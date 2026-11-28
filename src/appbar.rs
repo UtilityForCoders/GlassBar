@@ -2,6 +2,7 @@
 //! la tapan. Las usan el dock en el modo "siempre visible" (abajo) y la barra
 //! superior (arriba).
 use std::cell::Cell;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA,
@@ -16,9 +17,13 @@ pub const ABN_FULLSCREENAPP: usize = 2;
 
 pub struct AppBar {
     hwnd: HWND,
-    /// La última franja que se pidió con `ABM_SETPOS`.
-    placed: Cell<Option<RECT>>,
+    /// La última franja que se pidió con `ABM_SETPOS`, y cuándo.
+    placed: Cell<Option<(RECT, Instant)>>,
 }
+
+/// Cada cuánto, como mucho, se vuelve a pedir la misma franja porque el área de
+/// trabajo aún no la deja fuera (ver `needs_setpos`).
+const SETPOS_RETRY: Duration = Duration::from_secs(2);
 
 fn data(hwnd: HWND) -> APPBARDATA {
     APPBARDATA {
@@ -71,26 +76,39 @@ impl AppBar {
                 data.rc.top = data.rc.bottom - height;
             }
             // Cada `ABM_SETPOS` hace que Windows avise con `ABN_POSCHANGED` a las demás
-            // barras, y al recibirlo se vuelve a llamar aquí. Si la franja no cambió no
-            // se vuelve a pedir: con el dock y la barra superior a la vez, o con la
-            // barra nativa cambiando de estado al arrancar, los avisos se rebotaban
-            // sin fin y las barras se recolocaban (parpadeaban) una y otra vez.
-            if !needs_setpos(self.placed.get(), data.rc) {
-                ensure_work_area(monitor, data.rc, top);
+            // barras, y al recibirlo se vuelve a llamar aquí. Si la franja no cambió y el
+            // área de trabajo ya la deja fuera, no se vuelve a pedir: los avisos entre el
+            // dock, la barra superior y la barra nativa se rebotarían sin fin.
+            let missing = work_area_missing(monitor, data.rc, top);
+            if !needs_setpos(self.placed.get(), data.rc, missing, Instant::now()) {
                 return;
             }
             data.lParam = LPARAM(0);
             SHAppBarMessage(ABM_SETPOS, &mut data);
         }
-        self.placed.set(Some(data.rc));
-        ensure_work_area(monitor, data.rc, top);
+        self.placed.set(Some((data.rc, Instant::now())));
         refit_maximized(monitor);
     }
 }
 
-/// Si hay que volver a pedir la franja `wanted`: solo si es otra que la última pedida.
-fn needs_setpos(placed: Option<RECT>, wanted: RECT) -> bool {
-    placed != Some(wanted)
+/// Si hay que pedir la franja `wanted`: si es otra que la última pedida, o si el
+/// área de trabajo aún no la deja fuera (`missing`: Explorer la olvidó, p. ej. al
+/// cambiar el ocultar automático de su barra), como mucho una vez cada
+/// `SETPOS_RETRY`.
+///
+/// No se fuerza el área de trabajo a mano (`SPI_SETWORKAREA`): Explorer la vuelve a
+/// calcular sin la franja, avisa con `ABN_POSCHANGED` y se forzaría otra vez sin
+/// fin, con la barra nativa apareciendo y desapareciendo.
+fn needs_setpos(
+    placed: Option<(RECT, Instant)>,
+    wanted: RECT,
+    missing: bool,
+    now: Instant,
+) -> bool {
+    match placed {
+        Some((rect, at)) if rect == wanted => missing && now.duration_since(at) >= SETPOS_RETRY,
+        _ => true,
+    }
 }
 
 /// Dónde debería estar una ventana maximizada en el área de trabajo `work`, si está
@@ -197,16 +215,10 @@ pub fn missing_reservation(work: RECT, strip: RECT, top: bool) -> Option<RECT> {
     }
 }
 
-/// Explorer acepta la franja pero a veces no recalcula el área de trabajo hasta
-/// que cambia otra barra (pasa tras reiniciar GlassBar con la barra nativa oculta):
-/// las ventanas se maximizarían por debajo de la barra. Si no la recalculó, se pone
-/// a mano; Windows recoloca entonces las ventanas maximizadas.
-fn ensure_work_area(monitor: RECT, strip: RECT, top: bool) {
+/// Si el área de trabajo del monitor de `monitor` aún no deja fuera `strip`.
+fn work_area_missing(monitor: RECT, strip: RECT, top: bool) -> bool {
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SystemParametersInfoW, SPIF_SENDCHANGE, SPI_SETWORKAREA,
     };
     unsafe {
         let handle = MonitorFromRect(&monitor, MONITOR_DEFAULTTONEAREST);
@@ -214,17 +226,8 @@ fn ensure_work_area(monitor: RECT, strip: RECT, top: bool) {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if !GetMonitorInfoW(handle, &mut info).as_bool() {
-            return;
-        }
-        if let Some(mut work) = missing_reservation(info.rcWork, strip, top) {
-            let _ = SystemParametersInfoW(
-                SPI_SETWORKAREA,
-                0,
-                Some(&mut work as *mut RECT as *mut _),
-                SPIF_SENDCHANGE,
-            );
-        }
+        GetMonitorInfoW(handle, &mut info).as_bool()
+            && missing_reservation(info.rcWork, strip, top).is_some()
     }
 }
 
@@ -253,9 +256,40 @@ mod tests {
     #[test]
     fn the_same_strip_is_not_asked_for_twice() {
         let strip = rect(0, 1010, 1920, 1080);
-        assert!(needs_setpos(None, strip));
-        assert!(!needs_setpos(Some(strip), strip));
-        assert!(needs_setpos(Some(rect(0, 1020, 1920, 1080)), strip));
+        let at = Instant::now();
+        assert!(needs_setpos(None, strip, false, at));
+        assert!(!needs_setpos(Some((strip, at)), strip, false, at));
+        assert!(needs_setpos(
+            Some((rect(0, 1020, 1920, 1080), at)),
+            strip,
+            false,
+            at
+        ));
+    }
+
+    #[test]
+    fn a_forgotten_strip_is_asked_for_again_but_not_right_away() {
+        let strip = rect(0, 0, 1920, 35);
+        let at = Instant::now();
+        assert!(!needs_setpos(Some((strip, at)), strip, true, at));
+        assert!(!needs_setpos(
+            Some((strip, at)),
+            strip,
+            true,
+            at + Duration::from_millis(500)
+        ));
+        assert!(needs_setpos(
+            Some((strip, at)),
+            strip,
+            true,
+            at + SETPOS_RETRY
+        ));
+        assert!(!needs_setpos(
+            Some((strip, at)),
+            strip,
+            false,
+            at + SETPOS_RETRY
+        ));
     }
 
     #[test]
