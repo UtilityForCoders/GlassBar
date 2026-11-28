@@ -87,7 +87,7 @@ impl AppBar {
             SHAppBarMessage(ABM_SETPOS, &mut data);
         }
         self.placed.set(Some((data.rc, Instant::now())));
-        refit_maximized(monitor);
+        refit_maximized();
     }
 }
 
@@ -138,38 +138,40 @@ pub fn maximized_rect(window: RECT, work: RECT) -> Option<RECT> {
 /// Windows no siempre recoloca las ventanas que ya estaban maximizadas cuando una
 /// barra reserva su franja (pasa al abrir GlassBar con ventanas abiertas): se
 /// quedarían debajo de la barra hasta volver a pulsarlas. Se ajustan a mano al área
-/// de trabajo del monitor de `monitor`.
-fn refit_maximized(monitor: RECT) {
+/// de trabajo de su monitor. Se llama al pedir la franja y otra vez cuando Windows
+/// avisa de que cambió el área de trabajo (`SPI_SETWORKAREA`): al pedirla, Explorer
+/// aún puede no haberla actualizado.
+pub fn refit_maximized() {
     use windows::core::BOOL;
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, HMONITOR, MONITORINFO,
-        MONITOR_DEFAULTTONEAREST,
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, IsZoomed,
         SetWindowPos, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
     };
-    struct Target {
-        monitor: HMONITOR,
-        work: RECT,
-    }
-    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let target = &*(lparam.0 as *const Target);
+    unsafe extern "system" fn visit(hwnd: HWND, _: LPARAM) -> BOOL {
         if !IsWindowVisible(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
             return true.into();
         }
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == std::process::id()
-            || MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != target.monitor
-        {
+        if pid == std::process::id() {
+            return true.into();
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
             return true.into();
         }
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_err() {
             return true.into();
         }
-        if let Some(fit) = maximized_rect(rect, target.work) {
+        if let Some(fit) = maximized_rect(rect, info.rcWork) {
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -183,19 +185,7 @@ fn refit_maximized(monitor: RECT) {
         true.into()
     }
     unsafe {
-        let handle = MonitorFromRect(&monitor, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(handle, &mut info).as_bool() {
-            return;
-        }
-        let target = Target {
-            monitor: handle,
-            work: info.rcWork,
-        };
-        let _ = EnumWindows(Some(visit), LPARAM(&target as *const Target as isize));
+        let _ = EnumWindows(Some(visit), LPARAM(0));
     }
 }
 

@@ -4069,7 +4069,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                     Some(hwnd),
                     WM_WORK_AREA,
-                    WPARAM(0),
+                    wparam,
                     LPARAM(0),
                 );
             }
@@ -4131,6 +4131,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_WORK_AREA => {
             with_app(|app| app.shell.keep_work_area());
+            // Cambió el área de trabajo (una barra reservó o soltó su franja): las
+            // ventanas que ya estaban maximizadas se ajustan a la nueva.
+            const SPI_SETWORKAREA: usize = 0x2F;
+            if wparam.0 == SPI_SETWORKAREA {
+                appbar::refit_maximized();
+            }
             LRESULT(0)
         }
         WM_UPDATE => {
@@ -4539,6 +4545,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     if let Some(host) = &app.systray {
                         host.announce_again();
                     }
+                    // Por si Windows no avisó del área de trabajo al arrancar: las
+                    // ventanas maximizadas de antes no se quedan debajo de las barras.
+                    appbar::refit_maximized();
                 });
             } else if id == TIMER_TIP {
                 with_app(|app| {
