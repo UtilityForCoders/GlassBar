@@ -8,8 +8,8 @@
 //! app que lo envió. El historial vive en memoria: se pierde al cerrar GlassBar.
 use crate::apps::{fill_rounded, stroke_rounded};
 use crate::clock::{
-    draw_icon_aligned, draw_text_on_baseline, draw_text_semibold_on_baseline, fit_text,
-    line_metrics, text_width,
+    draw_icon_aligned, draw_text_on_baseline, draw_text_semibold_on_baseline, fit_semibold_text,
+    fit_text, line_metrics, text_width,
 };
 use crate::notifications::{keys, Key, Stack, Toast};
 use std::time::{Duration, Instant, SystemTime};
@@ -143,8 +143,8 @@ pub struct Center {
 }
 
 impl Center {
-    /// Apunta los avisos que hay ahora en pantalla. Devuelve las apps de los que
-    /// llegaron nuevos.
+    /// Apunta los avisos que hay ahora en pantalla. Devuelve los iconos (ver
+    /// `Toast::icon`) de los que llegaron nuevos.
     pub fn record(&mut self, toasts: &[Toast]) -> Vec<String> {
         let now = Instant::now();
         let keys = keys(toasts);
@@ -156,6 +156,8 @@ impl Center {
                     && (self.live.contains(key) || now.duration_since(e.last_live) < REPEAT)
             }) {
                 entry.last_live = now;
+                // Su imagen propia puede llegar en una lectura posterior.
+                entry.toast.logo.clone_from(&toast.logo);
                 continue;
             }
             if self.live.contains(key) {
@@ -166,8 +168,9 @@ impl Center {
                 .insert(0, Entry::new(self.next_id, key.clone(), toast.clone()));
             self.next_id += 1;
             self.unread += 1;
-            if !senders.contains(&toast.sender) {
-                senders.push(toast.sender.clone());
+            let icon = toast.icon().to_string();
+            if !senders.contains(&icon) {
+                senders.push(icon);
             }
         }
         self.entries.truncate(MAX_ENTRIES);
@@ -511,7 +514,7 @@ impl Center {
         let size = s(GROUP_SIZE);
         let (ascent, descent) = line_metrics(size);
         let cy = y + GROUP_H / 2.0;
-        let name = fit_text(sender, size, s(CARD_W - CLOSE_R * 2.0 - 12.0));
+        let name = fit_semibold_text(sender, size, s(CARD_W - CLOSE_R * 2.0 - 12.0));
         draw_text_semibold_on_baseline(
             image,
             &name,
@@ -547,7 +550,7 @@ impl Center {
         );
         icons.draw_icon(
             image,
-            &entry.toast.sender,
+            entry.toast.icon(),
             s(x + CARD_PAD),
             s(y + CARD_PAD),
             s(ICON),
@@ -575,7 +578,11 @@ impl Center {
             let size = s(TITLE_SIZE);
             let (ascent, descent) = line_metrics(size);
             let room = s(TEXT_W) - time_w.max(s(CLOSE_R * 2.0)) - s(6.0);
-            let title = fit_text(&title, size, room);
+            let title = if entry.toast.title.is_empty() {
+                fit_text(&title, s(BODY_SIZE), room)
+            } else {
+                fit_semibold_text(&title, size, room)
+            };
             let baseline = s(first + LINE / 2.0) + (ascent - descent) / 2.0;
             if entry.toast.title.is_empty() {
                 draw_text_on_baseline(image, &title, s(tx), baseline, s(BODY_SIZE), 0.85);
@@ -685,6 +692,7 @@ mod tests {
             body: body.into(),
             actions: Vec::new(),
             attribution: String::new(),
+            logo: String::new(),
         }
     }
 

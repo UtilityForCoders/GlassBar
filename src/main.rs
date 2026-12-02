@@ -50,6 +50,7 @@ mod style;
 mod system;
 mod systray;
 mod textfield;
+mod toastlogos;
 mod toggles;
 mod topbar;
 mod tray;

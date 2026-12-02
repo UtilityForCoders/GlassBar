@@ -534,7 +534,15 @@ fn badge_text(count: usize) -> String {
 }
 
 pub fn fit_text(text: &str, size: f32, width: f32) -> String {
-    let font = system_font();
+    fit_text_with(system_font(), text, size, width)
+}
+
+/// Como `fit_text`, para texto en seminegrita (más ancho que el normal).
+pub fn fit_semibold_text(text: &str, size: f32, width: f32) -> String {
+    fit_text_with(semibold_font(), text, size, width)
+}
+
+fn fit_text_with(font: &Font, text: &str, size: f32, width: f32) -> String {
     let advance = |c: char| {
         if invisible(c) {
             0.0
