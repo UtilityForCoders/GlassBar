@@ -14,8 +14,8 @@
 //! cierra a la fuerza, lo hace el vigilante (`restore_native`, ver `guard`).
 use crate::apps::{fill_rounded, stroke_rounded};
 use crate::clock::{
-    draw_icon, draw_text_on_baseline, draw_text_semibold_on_baseline, fit_text, line_metrics,
-    text_width,
+    draw_icon, draw_text_on_baseline, draw_text_semibold_on_baseline, fit_semibold_text, fit_text,
+    line_metrics, text_width,
 };
 use crate::spring::Spring;
 use std::cell::{Cell, RefCell};
@@ -59,6 +59,10 @@ pub struct Toast {
     /// De dónde viene, si Windows lo indica: "a través de Enlace Móvil" en los
     /// avisos de las apps del móvil.
     pub attribution: String,
+    /// Nombre de la imagen propia del aviso entre los iconos (ver `toastlogos`):
+    /// el icono de la web en los de Chrome, el de la app en los del móvil. Vacío si
+    /// no tiene o no se pudo leer.
+    pub logo: String,
 }
 
 /// Cómo se llama Enlace Móvil (antes "Tu teléfono") en el texto de origen de sus
@@ -77,6 +81,15 @@ pub const PHONE_LINK: &str = "\u{0}Enlace Móvil";
 const PHONE_LINK_APP: &str = "shell:AppsFolder\\Microsoft.YourPhone_8wekyb3d8bbwe!App";
 
 impl Toast {
+    /// Con qué nombre se guarda su icono: el de su imagen propia o el de su app.
+    pub fn icon(&self) -> &str {
+        if self.logo.is_empty() {
+            &self.sender
+        } else {
+            &self.logo
+        }
+    }
+
     /// Llega del móvil a través de Enlace Móvil (no de la app del PC).
     pub fn is_from_phone(&self) -> bool {
         let text = self.attribution.to_lowercase();
@@ -331,6 +344,7 @@ fn run(target: isize, message: u32, events: Sender<Event>, commands: Receiver<Co
             host: None,
             window: None,
             shown: Vec::new(),
+            logos: HashMap::new(),
             target,
             message,
             events,
@@ -343,12 +357,28 @@ fn run(target: isize, message: u32, events: Sender<Event>, commands: Receiver<Co
     }
 }
 
+/// Remitente, título, texto y origen de un aviso: con qué se busca su imagen.
+type LogoQuery = (String, String, String, String);
+
+/// La imagen propia de un aviso: desde cuándo se busca y su nombre, si se encontró.
+struct Logo {
+    since: Instant,
+    name: Option<String>,
+}
+
+/// Mientras se sigue buscando la imagen de un aviso que aún no la tiene.
+const LOGO_RETRY: Duration = Duration::from_secs(2);
+/// Avisos recordados con su imagen; pasado este número se olvidan todos.
+const MAX_LOGOS: usize = 200;
+
 struct Watch {
     automation: windows::Win32::UI::Accessibility::IUIAutomation,
     host: Option<Host>,
     /// La ventana de los avisos, cuando ya se sabe cuál es.
     window: Option<HWND>,
     shown: Vec<Toast>,
+    /// La imagen propia de cada aviso visto (ver `attach_logos`).
+    logos: HashMap<LogoQuery, Logo>,
     target: isize,
     message: u32,
     events: Sender<Event>,
@@ -415,7 +445,8 @@ impl Watch {
                 due = Some(now + READ_DELAY);
             }
             if due.is_some_and(|at| at <= Instant::now()) {
-                let toasts = self.read();
+                let mut toasts = self.read();
+                self.attach_logos(&mut toasts);
                 let now = Instant::now();
                 if !toasts.is_empty() {
                     seen = Some(now);
@@ -440,6 +471,37 @@ impl Watch {
 
     fn post(&self) {
         post(self.target, self.message);
+    }
+
+    /// Pone a cada aviso su imagen propia, si la tiene. La imagen se lee una vez por
+    /// aviso y se manda a la ventana antes que el aviso, para que llegue con icono.
+    fn attach_logos(&mut self, toasts: &mut [Toast]) {
+        if self.logos.len() > MAX_LOGOS {
+            self.logos.clear();
+        }
+        for toast in toasts {
+            let query = (
+                toast.sender.clone(),
+                toast.title.clone(),
+                toast.body.clone(),
+                toast.attribution.clone(),
+            );
+            let now = Instant::now();
+            let logo = self.logos.entry(query).or_insert(Logo {
+                since: now,
+                name: None,
+            });
+            if logo.name.is_none() && now.duration_since(logo.since) < LOGO_RETRY {
+                // Windows puede guardar el aviso un poco después de enseñarlo.
+                if let Some((name, picture)) = crate::toastlogos::find(toast) {
+                    let _ = self.events.send(Event::Icon(name.clone(), Some(picture)));
+                    logo.name = Some(name);
+                }
+            }
+            if let Some(name) = &logo.name {
+                toast.logo = name.clone();
+            }
+        }
     }
 
     /// Los avisos que se ven ahora. De paso reconoce la ventana de los avisos si
@@ -617,7 +679,7 @@ fn entries(
 }
 
 /// Texto en una línea, sin espacios de sobra ni caracteres de formato invisibles.
-fn clean(text: &str) -> String {
+pub fn clean(text: &str) -> String {
     text.chars()
         .filter(|&c| !is_invisible_format(c))
         .collect::<String>()
@@ -1041,6 +1103,8 @@ impl Stack {
         let mut fresh = Vec::new();
         for (key, toast) in keys.into_iter().zip(toasts) {
             if let Some(card) = self.cards.iter_mut().find(|c| c.key == key) {
+                // Su imagen propia puede llegar en una lectura posterior.
+                card.toast.logo.clone_from(&toast.logo);
                 if card.leaving || card.gone {
                     card.leaving = false;
                     card.gone = false;
@@ -1053,7 +1117,7 @@ impl Stack {
         let mut missing = Vec::new();
         for mut card in fresh.into_iter().rev() {
             card.enter.set_target(1.0);
-            let mut wanted = vec![card.toast.sender.clone()];
+            let mut wanted = vec![card.toast.icon().to_string()];
             if card.toast.is_from_phone() {
                 wanted.push(PHONE_LINK.to_string());
             }
@@ -1268,7 +1332,7 @@ impl Stack {
 
         // Icono de la app.
         let (ix, iy) = (x + PAD, y + PAD + 2.0);
-        self.draw_icon(image, &card.toast.sender, s(ix), s(iy), s(ICON));
+        self.draw_icon(image, card.toast.icon(), s(ix), s(iy), s(ICON));
         if card.toast.is_from_phone() {
             self.draw_phone_badge(image, s(ix + ICON), s(iy + ICON), scale);
         }
@@ -1316,7 +1380,7 @@ impl Stack {
         let mut line_top = y + PAD + 18.0;
         if !card.toast.title.is_empty() {
             let (ascent, _) = line_metrics(s(TITLE_SIZE));
-            let title = fit_text(&card.toast.title, s(TITLE_SIZE), s(TEXT_W));
+            let title = fit_semibold_text(&card.toast.title, s(TITLE_SIZE), s(TEXT_W));
             draw_text_semibold_on_baseline(
                 image,
                 &title,
@@ -1469,6 +1533,7 @@ mod tests {
             body: body.into(),
             actions: Vec::new(),
             attribution: String::new(),
+            logo: String::new(),
         }
     }
 
