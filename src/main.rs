@@ -21,6 +21,7 @@ mod categories;
 mod clock;
 mod colorpick;
 mod diag;
+mod dragdrop;
 mod extras;
 mod font;
 mod frames;
@@ -36,6 +37,7 @@ mod logo;
 mod monitors;
 mod notifcenter;
 mod notifications;
+mod peek;
 mod pins;
 mod preview;
 mod priority;
@@ -86,9 +88,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW, KillTimer,
     LoadCursorW, PostQuitMessage, RegisterClassExW, SetTimer, ShowWindow, TranslateMessage,
     UpdateLayeredWindow, IDC_ARROW, MA_NOACTIVATE, MSG, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WM_DESTROY, WM_DROPFILES, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::appmenu::{
@@ -156,6 +158,11 @@ const EDGE_MS: u32 = 40;
 /// descanse (se nota en la batería). Se hace todo lo mismo, cinco veces por segundo, y al
 /// primer movimiento vuelve el ritmo normal.
 const EDGE_IDLE_MS: u32 = 200;
+/// Temporizador de la vista previa que empieza el vistazo, y cuánto espera.
+const TIMER_PEEK: usize = 1;
+const PEEK_DELAY_MS: u32 = 400;
+/// Tiempo parado sobre un programa con algo arrastrado hasta traer su ventana.
+const DRAG_RAISE_MS: u64 = 500;
 /// Cuánto debe llevar quieto el puntero para pasar al sondeo lento.
 const EDGE_IDLE_AFTER: Duration = Duration::from_secs(2);
 /// Tiempo con el cursor quieto sobre un icono antes de mostrar su nombre.
@@ -2284,6 +2291,9 @@ struct App {
     /// en ella ni en su programa (se cierra tras un momento, para poder llegar a ella).
     preview: Option<PreviewWindow>,
     preview_away: Option<Instant>,
+    /// Programa del dock sobre el que está parado el cursor con algo arrastrado,
+    /// desde cuándo y si ya se trajo su ventana al frente (ver `check_drag_hover`).
+    drag_hover: Option<(HoverTarget, Instant, bool)>,
     animating: bool,
     last_tick: Instant,
     mouse_tracked: bool,
@@ -2444,6 +2454,7 @@ impl App {
             tooltip: Tooltip::new(hwnd).ok(),
             preview: PreviewWindow::new(hwnd).ok(),
             preview_away: None,
+            drag_hover: None,
             animating: false,
             last_tick: Instant::now(),
             mouse_tracked: false,
@@ -3945,6 +3956,63 @@ impl App {
         }
     }
 
+    /// Con algo arrastrado (un archivo, una pestaña del navegador…) y parado sobre
+    /// un programa abierto del dock, trae su ventana al frente al poco, como la
+    /// barra de Windows, para poder soltarlo dentro. Se mira el botón del ratón y no
+    /// los avisos de arrastre, porque las pestañas no se arrastran con OLE.
+    fn check_drag_hover(&mut self, cursor: POINT, inside: bool) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+        let button = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        let held = unsafe { GetAsyncKeyState(button.0 as i32) } < 0;
+        // Un clic o un arrastre del propio dock (reordenar iconos) no cuentan.
+        let own = self.bar.pressed.is_some() || self.bar.drag.is_some();
+        let target = if held && inside && !own {
+            let mut client = cursor;
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut client);
+            }
+            self.bar
+                .hit_test(client.x as f32, client.y as f32, self.scale)
+                .filter(|t| matches!(t, HoverTarget::PrimaryApp(_) | HoverTarget::OpenApp(_)))
+        } else {
+            None
+        };
+        match (target, self.drag_hover) {
+            (None, None) => {}
+            (None, Some(_)) => {
+                self.drag_hover = None;
+                if !self.mouse_tracked && self.bar.hovered.is_some() {
+                    self.bar.update_hover(None);
+                    self.start_animating();
+                    self.render();
+                }
+            }
+            (Some(target), Some((current, since, raised))) if current == target => {
+                if !raised && since.elapsed() >= Duration::from_millis(DRAG_RAISE_MS) {
+                    self.drag_hover = Some((target, since, true));
+                    if let Some(window) = self.bar.item_mut(target).and_then(|a| a.window) {
+                        apps::raise_window(window);
+                    }
+                }
+            }
+            (Some(target), _) => {
+                self.drag_hover = Some((target, Instant::now(), false));
+                if self.bar.hovered != Some(target) {
+                    self.bar.update_hover(Some(target));
+                    self.start_animating();
+                    self.render();
+                }
+            }
+        }
+    }
+
     fn expand(&mut self) {
         self.reveal();
         self.start_animating();
@@ -4207,40 +4275,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
                 app.toggle_launcher();
-            });
-            LRESULT(0)
-        }
-        WM_DROPFILES => {
-            use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
-            let drop = HDROP(wparam.0 as *mut _);
-            let count = DragQueryFileW(drop, u32::MAX, None);
-            let mut paths = Vec::new();
-            for i in 0..count {
-                let len = DragQueryFileW(drop, i, None);
-                let mut wide = vec![0u16; len as usize + 1];
-                DragQueryFileW(drop, i, Some(&mut wide));
-                paths.push(String::from_utf16_lossy(&wide[..len as usize]));
-            }
-            DragFinish(drop);
-            with_app(|app| {
-                let mut changed = false;
-                for path in paths {
-                    if app
-                        .bar
-                        .primary_apps
-                        .iter()
-                        .any(|a| a.entry.command.eq_ignore_ascii_case(&path))
-                    {
-                        continue;
-                    }
-                    if let Some(item) = pins::from_drop(path) {
-                        app.bar.primary_apps.push(item);
-                        changed = true;
-                    }
-                }
-                if changed {
-                    app.pins_changed();
-                }
             });
             LRESULT(0)
         }
@@ -4610,6 +4644,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         && pt.x < app.pos.x + app.surface.width as i32
                         && pt.y >= app.y_shown
                         && pt.y < app.screen_bottom;
+                    app.check_drag_hover(pt, inside);
                     app.visibility.sample(
                         (at_edge && !app.fullscreen)
                             || (app.styles.always_visible() && !app.fullscreen)
@@ -4656,6 +4691,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             || app.busy()
                             || app.keyboard_nav.is_some()
                             || app.bar.pressed.is_some()
+                            || app.drag_hover.is_some()
                             || app.preview.as_ref().is_some_and(|p| p.visible),
                     );
                     if slow != app.edge_slow {
@@ -4705,6 +4741,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // `--replace` no pasa por aquí y sigue cerrándolo.
         windows::Win32::UI::WindowsAndMessaging::WM_SYSCOMMAND if is_sc_close(wparam) => LRESULT(0),
         WM_DESTROY => {
+            let _ = windows::Win32::System::Ole::RevokeDragDrop(hwnd);
             with_app(|app| {
                 app.release_shell();
             });
@@ -6882,6 +6919,8 @@ struct PreviewWindow {
     layout: preview::Layout,
     hovered: Option<usize>,
     close_hovered: Option<usize>,
+    /// Tarjeta cuya ventana se está enseñando con el vistazo (ver `peek`).
+    peeking: Option<usize>,
 }
 impl PreviewWindow {
     fn new(owner: HWND) -> Result<Self> {
@@ -6915,7 +6954,41 @@ impl PreviewWindow {
             layout: preview::Layout::default(),
             hovered: None,
             close_hovered: None,
+            peeking: None,
         })
+    }
+
+    /// El cursor pasó a la tarjeta `index`: si ya hay vistazo, cambia a su ventana
+    /// al momento; si no, empieza tras un instante parado en ella, como en Windows.
+    fn hover_card(&mut self, index: Option<usize>) {
+        let Some(index) = index else {
+            return;
+        };
+        if self.peeking.is_some() {
+            self.peek(index);
+        } else {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_PEEK, PEEK_DELAY_MS, None);
+            }
+        }
+    }
+
+    fn peek(&mut self, index: usize) {
+        if let Some(&window) = self.sources.get(index) {
+            if self.peeking != Some(index) {
+                peek::show(window, self.hwnd);
+                self.peeking = Some(index);
+            }
+        }
+    }
+
+    fn end_peek(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_PEEK);
+        }
+        if self.peeking.take().is_some() {
+            peek::hide();
+        }
     }
 
     fn unregister(&mut self) {
@@ -6945,6 +7018,7 @@ impl PreviewWindow {
             self.target = Some(target);
             return true;
         }
+        self.end_peek();
         self.unregister();
         self.sources.clear();
         self.titles.clear();
@@ -7087,6 +7161,7 @@ impl PreviewWindow {
         if !self.visible && self.thumbnails.is_empty() {
             return;
         }
+        self.end_peek();
         self.unregister();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -7161,6 +7236,9 @@ unsafe extern "system" fn preview_wndproc(
                 let hovered = panel.layout.card_at(x, y);
                 let close = panel.layout.close_at(x, y);
                 if (hovered, close) != (panel.hovered, panel.close_hovered) {
+                    if hovered != panel.hovered {
+                        panel.hover_card(hovered);
+                    }
                     panel.hovered = hovered;
                     panel.close_hovered = close;
                     panel.render();
@@ -7171,9 +7249,21 @@ unsafe extern "system" fn preview_wndproc(
         WM_MOUSELEAVE => {
             with_app(|app| {
                 if let Some(panel) = app.preview.as_mut().filter(|p| p.visible) {
+                    panel.end_peek();
                     panel.hovered = None;
                     panel.close_hovered = None;
                     panel.render();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_PEEK => {
+            let _ = KillTimer(Some(hwnd), TIMER_PEEK);
+            with_app(|app| {
+                if let Some(panel) = app.preview.as_mut().filter(|p| p.visible) {
+                    if let Some(index) = panel.hovered {
+                        panel.peek(index);
+                    }
                 }
             });
             LRESULT(0)
@@ -7216,6 +7306,71 @@ unsafe extern "system" fn tooltip_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Mientras se arrastra algo sobre el dock: qué hay bajo `point` (en pantalla), y
+/// lo marca como al pasar el ratón.
+fn drag_over_dock(point: POINT) -> dragdrop::Over {
+    with_app(|app| {
+        app.expand();
+        let mut client = point;
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(app.hwnd, &mut client);
+        }
+        let target = app
+            .bar
+            .hit_test(client.x as f32, client.y as f32, app.scale);
+        if target != app.bar.hovered {
+            app.bar.update_hover(target);
+            app.start_animating();
+            app.render();
+        }
+        match target {
+            Some(t @ (HoverTarget::PrimaryApp(_) | HoverTarget::OpenApp(_))) => {
+                app.bar.item_mut(t).map_or(dragdrop::Over::Nothing, |item| {
+                    dragdrop::Over::App(item.pin_entry().command)
+                })
+            }
+            Some(_) => dragdrop::Over::Nothing,
+            None => dragdrop::Over::Empty,
+        }
+    })
+    .unwrap_or(dragdrop::Over::Nothing)
+}
+
+/// Lo arrastrado salió del dock o se soltó.
+fn drag_left_dock() {
+    with_app(|app| {
+        if !app.mouse_tracked && app.bar.hovered.is_some() {
+            app.bar.update_hover(None);
+            app.start_animating();
+            app.render();
+        }
+    });
+}
+
+/// Ancla los programas soltados en un hueco del dock; lo demás no se ancla.
+fn pin_dropped(paths: Vec<String>) {
+    with_app(|app| {
+        let mut changed = false;
+        for path in paths {
+            if app
+                .bar
+                .primary_apps
+                .iter()
+                .any(|a| a.entry.command.eq_ignore_ascii_case(&path))
+            {
+                continue;
+            }
+            if let Some(item) = pins::from_drop(path) {
+                app.bar.primary_apps.push(item);
+                changed = true;
+            }
+        }
+        if changed {
+            app.pins_changed();
+        }
+    });
 }
 
 /// Opción elegida en el menú de la app `target` del dock.
@@ -8376,7 +8531,16 @@ fn main() -> Result<()> {
             None,
         )?;
 
-        windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
+        // Soltar en el dock (ver `dragdrop`). OLE debe iniciarse en este hilo, el
+        // de las ventanas.
+        if windows::Win32::System::Ole::OleInitialize(None).is_ok() {
+            let target = dragdrop::DropTarget::create(dragdrop::Dock {
+                over: drag_over_dock,
+                leave: drag_left_dock,
+                pin: pin_dropped,
+            });
+            let _ = windows::Win32::System::Ole::RegisterDragDrop(hwnd, &target);
+        }
         let mut app = App::new(hwnd)?;
         app.sync_appbar();
         app.sync_top_bar();

@@ -244,6 +244,19 @@ pub fn focus_window(hwnd: isize) -> bool {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
             return true;
         }
+    }
+    raise_window(hwnd.0 as isize)
+}
+
+/// Restaura y enfoca la ventana, aunque ya esté al frente (al arrastrar algo sobre
+/// su programa no se minimiza).
+pub fn raise_window(hwnd: isize) -> bool {
+    let hwnd = HWND(hwnd as *mut _);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        let minimized = IsIconic(hwnd).as_bool();
         if minimized {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
