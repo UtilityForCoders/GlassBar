@@ -4260,6 +4260,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 app.update_style();
                 app.update_active_app();
                 app.refresh_top_bar();
+                if apps::mark_active(&mut app.bar.primary_apps, &mut app.bar.open_apps) {
+                    app.render();
+                }
             });
             LRESULT(0)
         }
@@ -4544,8 +4547,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             panel.render();
                         }
                     }
-                    let running = |app: &App| -> Vec<bool> {
-                        app.bar.primary_apps.iter().map(|a| a.is_running).collect()
+                    let running = |app: &App| -> Vec<(bool, bool)> {
+                        let pinned = app.bar.primary_apps.iter();
+                        pinned
+                            .chain(app.bar.open_apps.iter())
+                            .map(|a| (a.is_running, a.active))
+                            .collect()
                     };
                     let was_running = running(app);
                     let opened_or_closed = apps::update_running_apps(

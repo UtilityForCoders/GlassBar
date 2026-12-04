@@ -461,19 +461,18 @@ pub fn text_width(text: &str, size: f32) -> f32 {
         .map(|c| font_for(system_font(), c).metrics(c, size).advance_width)
         .sum()
 }
-/// Fondo gris de la pastilla de avisos sin leer.
-const BADGE_FILL: [u8; 4] = [92, 92, 96, 255];
 
-/// Número de avisos sin leer del centro de notificaciones, en una pastilla gris
+/// Número de avisos sin leer del centro de notificaciones, en una pastilla del énfasis
 /// centrada en `(cx, cy)` (píxeles). Devuelve su ancho.
 pub fn draw_badge(image: &mut Pixmap, count: usize, cx: f32, cy: f32, scale: f32) -> f32 {
     let text = badge_text(count);
     let size = 10.0 * scale;
     let height = 15.0 * scale;
     let width = (text_width(&text, size) + 8.0 * scale).max(height);
+    // Con el tono oscuro del énfasis, el que Windows usa con texto blanco encima.
     crate::apps::fill_rounded(
         image,
-        BADGE_FILL,
+        crate::accent::current().dark,
         cx - width / 2.0,
         cy - height / 2.0,
         width,

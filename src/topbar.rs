@@ -72,7 +72,9 @@ impl TopBar {
             *right -= width;
         };
         push(HoverTarget::ShowDesktop, DESKTOP_W, &mut right);
-        let mut clock = text_width(&self.clock, TEXT) + TEXT_PAD * 2.0;
+        // Con todas las cifras como la más ancha: la zona no cambia de ancho cada
+        // minuto (o segundo) y el centro de control no baila a su izquierda.
+        let mut clock = text_width(&widest_digits(&self.clock), TEXT) + TEXT_PAD * 2.0;
         if self.unread > 0 {
             clock += crate::clock::badge_width(self.unread) + BADGE_GAP;
         }
@@ -141,6 +143,11 @@ impl TopBar {
                 .into_iter()
                 .find(|(t, _, _)| Some(*t) == Some(hovered))
             {
+                let radius = if hovered == HoverTarget::Status(0) {
+                    HOVER_H / 2.0
+                } else {
+                    HOVER_R
+                };
                 crate::apps::fill_rounded(
                     pixmap,
                     [255, 255, 255, 30],
@@ -148,7 +155,31 @@ impl TopBar {
                     cy - s(HOVER_H / 2.0),
                     s(right - left - 2.0),
                     s(HOVER_H),
-                    s(HOVER_R),
+                    s(radius),
+                );
+            }
+        }
+        // El centro de control se ve como un solo botón aunque no tenga el cursor:
+        // una cápsula tenue con borde agrupa el idioma, la red, el volumen y la
+        // batería, que se pulsan juntos.
+        if self.appearance != Appearance::Clear && self.hovered != Some(HoverTarget::Status(0)) {
+            if let Some((_, left, right)) = self
+                .zones()
+                .into_iter()
+                .find(|(t, _, _)| *t == HoverTarget::Status(0))
+            {
+                let (x, y) = (s(left + 1.0), cy - s(HOVER_H / 2.0));
+                let (w, h) = (s(right - left - 2.0), s(HOVER_H));
+                crate::apps::fill_rounded(pixmap, [255, 255, 255, 14], x, y, w, h, h / 2.0);
+                crate::apps::stroke_rounded(
+                    pixmap,
+                    [255, 255, 255, 30],
+                    x,
+                    y,
+                    w,
+                    h,
+                    h / 2.0,
+                    scale * 0.75,
                 );
             }
         }
@@ -234,6 +265,23 @@ impl TopBar {
             );
         }
     }
+}
+
+/// `text` con cada cifra cambiada por la más ancha de la fuente, para medir un
+/// ancho que no dependa de la hora.
+fn widest_digits(text: &str) -> String {
+    let widest = ('0'..='9')
+        .max_by(|a, b| {
+            let (a, b) = (
+                text_width(&a.to_string(), TEXT),
+                text_width(&b.to_string(), TEXT),
+            );
+            a.total_cmp(&b)
+        })
+        .unwrap_or('0');
+    text.chars()
+        .map(|c| if c.is_ascii_digit() { widest } else { c })
+        .collect()
 }
 
 #[cfg(test)]
