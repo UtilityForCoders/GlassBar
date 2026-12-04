@@ -491,7 +491,13 @@ impl SpotlightState {
             0.0,
         );
         let mut hints = vec![("↑ ↓", "moverse"), ("Enter", "abrir")];
-        if !self.suggesting {
+        // Solo las apps y los archivos se pueden mostrar en su carpeta.
+        let revealable = match self.results.get(self.selected) {
+            Some(Item::App(_)) => true,
+            Some(Item::Extra(extra)) => extra.kind == Kind::File,
+            None => false,
+        };
+        if !self.suggesting && revealable {
             hints.push(("Ctrl+Enter", "mostrar en carpeta"));
         }
         if self.completion().is_some() {
