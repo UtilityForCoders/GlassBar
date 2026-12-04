@@ -2172,6 +2172,12 @@ unsafe extern "system" fn spotlight_wndproc(
                     }
                     0x28 => panel.model.move_selection(1),
                     0x26 => panel.model.move_selection(-1),
+                    // Tab completa el nombre del mejor resultado, como Spotlight.
+                    0x09 => {
+                        if !panel.model.complete() {
+                            return;
+                        }
+                    }
                     // Los atajos de cualquier cuadro de texto de Windows: Ctrl+A,
                     // Ctrl+C/Ctrl+Insert, Ctrl+X/Mayús+Supr, Ctrl+V/Mayús+Insert, y
                     // Ctrl+Z/Ctrl+Y (o Ctrl+Mayús+Z) para deshacer y rehacer.
