@@ -739,9 +739,22 @@ impl SettingsState {
                     s(6.0),
                 );
             }
+            if selected {
+                // Marca de énfasis bajo la pestaña activa, como la navegación de
+                // Windows 11: se ve cuál es sin depender del gris del fondo.
+                fill_rounded(
+                    image,
+                    crate::accent::current().light,
+                    s(left + width / 2.0 - 8.0),
+                    s(TABS_TOP + TABS_H - 6.0),
+                    s(16.0),
+                    s(3.0),
+                    s(1.5),
+                );
+            }
             let name = page.name();
             let tx = s(left + width / 2.0) - text_width(name, size) / 2.0;
-            let opacity = if selected { 1.0 } else { 0.7 };
+            let opacity = if selected { 1.0 } else { 0.78 };
             draw_text_on_baseline(image, name, tx, baseline, size, opacity);
         }
     }
@@ -780,7 +793,18 @@ fn draw_picker(
             s(PICKER_H),
             s(6.0),
         );
-        let opacity = if enabled { 0.95 } else { 0.5 };
+        // Borde: el selector se reconoce como control aunque el fondo sea claro.
+        crate::apps::stroke_rounded(
+            image,
+            [255, 255, 255, 34],
+            s(left),
+            s(cy - PICKER_H / 2.0),
+            s(PICKER_W),
+            s(PICKER_H),
+            s(6.0),
+            scale * 0.75,
+        );
+        let opacity = if enabled { 0.95 } else { 0.6 };
         let size = s(TEXT);
         let (ascent, descent) = line_metrics(size);
         let baseline = s(cy) + (ascent - descent) / 2.0;
