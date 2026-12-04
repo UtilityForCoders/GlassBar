@@ -9,8 +9,20 @@ use crate::clock::{draw_text_on_baseline, draw_text_semibold, line_metrics, text
 use crate::style::{Appearance, Choice, State, Styles};
 use tiny_skia::Pixmap;
 
-pub const WIDTH: f32 = 420.0;
+pub const WIDTH: f32 = LEFT + CONTENT_W + PAD;
 const PAD: f32 = 16.0;
+/// Navegación lateral entre páginas, como la Configuración de Windows 11.
+const NAV_W: f32 = 168.0;
+const NAV_TOP: f32 = TITLE_H + 4.0;
+const NAV_ITEM: f32 = 38.0;
+const NAV_SIZE: f32 = 13.0;
+/// Borde izquierdo y ancho de la página, a la derecha de la navegación.
+const LEFT: f32 = NAV_W + PAD;
+const CONTENT_W: f32 = 388.0;
+/// Título de la página, encima de sus filas.
+const PAGE_TITLE_H: f32 = 40.0;
+/// Fila con una línea de descripción debajo del nombre.
+const ROW_DESC: f32 = 54.0;
 const TITLE_H: f32 = 58.0;
 const SECTION_H: f32 = 34.0;
 const ROW: f32 = 42.0;
@@ -38,14 +50,10 @@ const BUTTON_W: f32 = 150.0;
 const BACKUP_W: f32 = 72.0;
 const BACKUP_GAP: f32 = 6.0;
 const TEXT: f32 = 13.0;
-/// Pestañas de las páginas, bajo el título.
-const TABS_TOP: f32 = TITLE_H + 4.0;
-const TABS_H: f32 = 32.0;
-const TAB_SIZE: f32 = 12.5;
 /// Borde superior de las filas de la página.
-const CONTENT_TOP: f32 = TABS_TOP + TABS_H + 8.0;
+const CONTENT_TOP: f32 = TITLE_H + PAGE_TITLE_H;
 
-/// Páginas de la configuración, en el orden de las pestañas.
+/// Páginas de la configuración, en el orden de la navegación lateral.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     #[default]
@@ -70,11 +78,20 @@ impl Page {
             Page::GlassBar => "GlassBar",
         }
     }
+    /// Icono de la página en la navegación (Segoe Fluent Icons).
+    fn glyph(self) -> char {
+        match self {
+            Page::Dock => '\u{E8A9}',
+            Page::Appearance => '\u{E790}',
+            Page::Notifications => '\u{EA8F}',
+            Page::GlassBar => '\u{E946}',
+        }
+    }
 }
 
-/// Ancho de cada pestaña.
-fn tab_width() -> f32 {
-    (WIDTH - PAD * 2.0) / Page::ALL.len() as f32
+/// Borde superior del elemento `index` de la navegación.
+fn nav_top(index: usize) -> f32 {
+    NAV_TOP + index as f32 * NAV_ITEM
 }
 
 /// Interruptores de la sección del dock.
@@ -182,6 +199,7 @@ fn lines(page: Page) -> Vec<Line> {
 fn line_height(line: Line) -> f32 {
     match line {
         Line::Section(_) => SECTION_H,
+        Line::Switch(_) => ROW_DESC,
         _ => ROW,
     }
 }
@@ -206,7 +224,8 @@ pub fn height() -> f32 {
         .iter()
         .map(|&page| lines(page).into_iter().map(line_height).sum::<f32>())
         .fold(0.0, f32::max);
-    CONTENT_TOP + longest + PAD / 2.0
+    let nav = nav_top(Page::ALL.len()) + PAD;
+    (CONTENT_TOP + longest + PAD / 2.0).max(nav)
 }
 
 fn switch_label(switch: Switch) -> &'static str {
@@ -216,6 +235,17 @@ fn switch_label(switch: Switch) -> &'static str {
         Switch::ClockSeconds => "Mostrar los segundos en el reloj",
         Switch::Notifications => "Notificaciones arriba a la derecha",
         Switch::Autostart => "Iniciar con Windows",
+    }
+}
+
+/// Lo que hace cada interruptor, en la línea de debajo de su nombre.
+fn switch_description(switch: Switch) -> &'static str {
+    match switch {
+        Switch::AutoHide => "Se esconde y vuelve al acercar el cursor al borde",
+        Switch::TopBar => "El reloj y la bandeja pasan a una barra arriba",
+        Switch::ClockSeconds => "El reloj se actualiza cada segundo",
+        Switch::Notifications => "Los avisos de las apps salen junto al reloj",
+        Switch::Autostart => "GlassBar se abre al iniciar sesión",
     }
 }
 
@@ -274,10 +304,15 @@ impl SettingsState {
                 return Some(Hit::Minimize);
             }
         }
-        if (TABS_TOP..TABS_TOP + TABS_H).contains(&y) {
-            let at = ((x - PAD) / tab_width()).floor();
-            let inside = x >= PAD && at < Page::ALL.len() as f32;
-            return inside.then(|| Hit::Page(Page::ALL[at as usize]));
+        if x < NAV_W {
+            return Page::ALL
+                .into_iter()
+                .enumerate()
+                .find(|(i, _)| {
+                    (PAD - 8.0..NAV_W).contains(&x)
+                        && (nav_top(*i)..nav_top(*i) + NAV_ITEM - 2.0).contains(&y)
+                })
+                .map(|(_, page)| Hit::Page(page));
         }
         let (line, top) = layout(self.page)
             .into_iter()
@@ -442,7 +477,15 @@ impl SettingsState {
             );
         }
 
-        self.draw_tabs(image, scale);
+        self.draw_nav(image, scale);
+        draw_text_semibold(
+            image,
+            self.page.name(),
+            s(LEFT + 2.0),
+            s(TITLE_H + 2.0),
+            s(20.0),
+            1.0,
+        );
 
         let size = s(TEXT);
         let (ascent, descent) = line_metrics(size);
@@ -454,20 +497,29 @@ impl SettingsState {
             match line {
                 Line::Section(title) => {
                     let small = s(11.5);
-                    draw_text_on_baseline(image, title, s(PAD + 2.0), s(top + 24.0), small, 0.6);
+                    draw_text_on_baseline(image, title, s(LEFT + 2.0), s(top + 24.0), small, 0.6);
                 }
                 Line::Switch(switch) => {
                     let hit = Hit::Switch(switch);
                     if row_hover(hit) {
-                        self.row_highlight(image, top, scale);
+                        self.row_highlight(image, top, line_height(line), scale);
                     }
+                    // Nombre y, debajo, lo que hace en pequeño.
                     draw_text_on_baseline(
                         image,
                         switch_label(switch),
-                        s(PAD + 2.0),
-                        baseline,
+                        s(LEFT + 2.0),
+                        baseline - s(8.0),
                         size,
                         0.95,
+                    );
+                    draw_text_on_baseline(
+                        image,
+                        switch_description(switch),
+                        s(LEFT + 2.0),
+                        baseline + s(9.0),
+                        s(11.5),
+                        0.62,
                     );
                     draw_switch(
                         image,
@@ -483,12 +535,19 @@ impl SettingsState {
                     crate::clock::draw_icon_aligned(
                         image,
                         state.glyph(),
-                        s(PAD + 10.0),
+                        s(LEFT + 10.0),
                         s(cy),
                         s(14.0),
                         0.8,
                     );
-                    draw_text_on_baseline(image, state.name(), s(PAD + 28.0), baseline, size, 0.95);
+                    draw_text_on_baseline(
+                        image,
+                        state.name(),
+                        s(LEFT + 28.0),
+                        baseline,
+                        size,
+                        0.95,
+                    );
                     let picker = right - PICKER_W;
                     if state != State::Desktop {
                         let x = picker - 12.0 - SWITCH_W;
@@ -510,7 +569,7 @@ impl SettingsState {
                     draw_text_on_baseline(
                         image,
                         "Tamaño del dock",
-                        s(PAD + 2.0),
+                        s(LEFT + 2.0),
                         baseline,
                         size,
                         0.95,
@@ -528,11 +587,11 @@ impl SettingsState {
                 }
                 Line::StartColor => {
                     // El logo con el color elegido, como muestra.
-                    crate::apps::draw_windows_start_icon(image, s(PAD + 10.0), s(cy), 14.0, scale);
+                    crate::apps::draw_windows_start_icon(image, s(LEFT + 10.0), s(cy), 14.0, scale);
                     draw_text_on_baseline(
                         image,
                         "Color del logo de Inicio",
-                        s(PAD + 28.0),
+                        s(LEFT + 28.0),
                         baseline,
                         size,
                         0.95,
@@ -574,7 +633,7 @@ impl SettingsState {
                     draw_text_on_baseline(
                         image,
                         "Opacidad de los menús",
-                        s(PAD + 2.0),
+                        s(LEFT + 2.0),
                         baseline,
                         size,
                         0.95,
@@ -590,7 +649,7 @@ impl SettingsState {
                     draw_text_on_baseline(
                         image,
                         "Apps silenciadas",
-                        s(PAD + 2.0),
+                        s(LEFT + 2.0),
                         baseline,
                         size,
                         0.95,
@@ -620,7 +679,7 @@ impl SettingsState {
                     draw_text_on_baseline(
                         image,
                         "Actualizaciones",
-                        s(PAD + 2.0),
+                        s(LEFT + 2.0),
                         baseline,
                         size,
                         0.95,
@@ -651,7 +710,7 @@ impl SettingsState {
                     draw_text_on_baseline(
                         image,
                         "Copia de la configuración",
-                        s(PAD + 2.0),
+                        s(LEFT + 2.0),
                         baseline,
                         size,
                         0.95,
@@ -678,12 +737,12 @@ impl SettingsState {
                 }
                 Line::Exit => {
                     if row_hover(Hit::Exit) {
-                        self.row_highlight(image, top, scale);
+                        self.row_highlight(image, top, line_height(line), scale);
                     }
                     draw_text_on_baseline(
                         image,
                         "Salir de GlassBar",
-                        s(PAD + 2.0),
+                        s(LEFT + 2.0),
                         baseline,
                         size,
                         0.95,
@@ -708,65 +767,62 @@ impl SettingsState {
         }
     }
 
-    /// Pestañas de las páginas: un carril con la de la página que se ve resaltada.
-    fn draw_tabs(&self, image: &mut Pixmap, scale: f32) {
+    /// Navegación lateral: icono y nombre de cada página; la que se ve, resaltada
+    /// y con la marca del color de énfasis a la izquierda, como en Windows 11.
+    fn draw_nav(&self, image: &mut Pixmap, scale: f32) {
         let s = |v: f32| v * scale;
-        fill_rounded(
-            image,
-            [255, 255, 255, 12],
-            s(PAD),
-            s(TABS_TOP),
-            s(WIDTH - PAD * 2.0),
-            s(TABS_H),
-            s(8.0),
-        );
-        let size = s(TAB_SIZE);
+        let size = s(NAV_SIZE);
         let (ascent, descent) = line_metrics(size);
-        let baseline = s(TABS_TOP + TABS_H / 2.0) + (ascent - descent) / 2.0;
-        let width = tab_width();
         for (i, page) in Page::ALL.into_iter().enumerate() {
-            let left = PAD + i as f32 * width;
+            let top = nav_top(i);
+            let (left, w, h) = (PAD - 8.0, NAV_W - PAD + 8.0, NAV_ITEM - 2.0);
             let selected = page == self.page;
             let hovered = self.hovered == Some(Hit::Page(page));
             if selected || hovered {
                 fill_rounded(
                     image,
-                    [255, 255, 255, if selected { 34 } else { 16 }],
-                    s(left + 3.0),
-                    s(TABS_TOP + 3.0),
-                    s(width - 6.0),
-                    s(TABS_H - 6.0),
+                    [255, 255, 255, if selected { 26 } else { 14 }],
+                    s(left),
+                    s(top),
+                    s(w),
+                    s(h),
                     s(6.0),
                 );
             }
             if selected {
-                // Marca de énfasis bajo la pestaña activa, como la navegación de
-                // Windows 11: se ve cuál es sin depender del gris del fondo.
                 fill_rounded(
                     image,
                     crate::accent::current().light,
-                    s(left + width / 2.0 - 8.0),
-                    s(TABS_TOP + TABS_H - 6.0),
-                    s(16.0),
+                    s(left),
+                    s(top + h / 2.0 - 8.0),
                     s(3.0),
+                    s(16.0),
                     s(1.5),
                 );
             }
-            let name = page.name();
-            let tx = s(left + width / 2.0) - text_width(name, size) / 2.0;
+            let cy = top + h / 2.0;
             let opacity = if selected { 1.0 } else { 0.78 };
-            draw_text_on_baseline(image, name, tx, baseline, size, opacity);
+            crate::clock::draw_icon_aligned(
+                image,
+                page.glyph(),
+                s(left + 20.0),
+                s(cy),
+                s(15.0),
+                opacity,
+            );
+            let baseline = s(cy) + (ascent - descent) / 2.0;
+            draw_text_on_baseline(image, page.name(), s(left + 40.0), baseline, size, opacity);
         }
     }
 
-    fn row_highlight(&self, image: &mut Pixmap, top: f32, scale: f32) {
+    fn row_highlight(&self, image: &mut Pixmap, top: f32, height: f32, scale: f32) {
         fill_rounded(
             image,
             [255, 255, 255, 16],
-            (PAD - 8.0) * scale,
+            (LEFT - 8.0) * scale,
             (top + 3.0) * scale,
-            (WIDTH - PAD * 2.0 + 16.0) * scale,
-            (ROW - 6.0) * scale,
+            (CONTENT_W + 16.0) * scale,
+            (height - 6.0) * scale,
             6.0 * scale,
         );
     }
@@ -948,16 +1004,19 @@ mod tests {
         use crate::appmenu::{CMD_AUTOHIDE, CMD_EXIT, CMD_TOP_BAR, CMD_UPDATE_CHECK};
         let hit = |line, x| on(line).hit_test(x, row_center(line));
         let at = |line, x| hit(line, x).and_then(|h| state().command(h));
-        assert_eq!(at(Line::Switch(Switch::AutoHide), 40.0), Some(CMD_AUTOHIDE));
+        assert_eq!(
+            at(Line::Switch(Switch::AutoHide), LEFT + 40.0),
+            Some(CMD_AUTOHIDE)
+        );
         assert_eq!(
             at(Line::Switch(Switch::TopBar), WIDTH - 30.0),
             Some(CMD_TOP_BAR)
         );
-        assert_eq!(at(Line::Exit, 60.0), Some(CMD_EXIT));
+        assert_eq!(at(Line::Exit, LEFT + 60.0), Some(CMD_EXIT));
         assert_eq!(at(Line::Update, WIDTH - PAD - 10.0), Some(CMD_UPDATE_CHECK));
-        assert_eq!(hit(Line::Update, 40.0), None);
+        assert_eq!(hit(Line::Update, LEFT + 40.0), None);
         assert_eq!(
-            hit(Line::Section("Según lo que hay en pantalla"), 40.0),
+            hit(Line::Section("Según lo que hay en pantalla"), LEFT + 40.0),
             None
         );
     }
@@ -970,12 +1029,11 @@ mod tests {
         }
         // Debajo de la última fila de la página no hay nada que pulsar.
         let y = row_center(Line::Opacity);
-        assert_eq!(state().hit_test(60.0, y), None);
+        assert_eq!(state().hit_test(LEFT + 60.0, y), None);
         let settings = state();
-        let tab_y = TABS_TOP + TABS_H / 2.0;
         for (i, page) in Page::ALL.into_iter().enumerate() {
-            let x = PAD + tab_width() * (i as f32 + 0.5);
-            assert_eq!(settings.hit_test(x, tab_y), Some(Hit::Page(page)));
+            let y = nav_top(i) + NAV_ITEM / 2.0;
+            assert_eq!(settings.hit_test(PAD + 30.0, y), Some(Hit::Page(page)));
         }
         assert_eq!(settings.command(Hit::Page(Page::GlassBar)), None);
         assert!(height() < 500.0);
