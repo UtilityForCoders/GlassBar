@@ -95,6 +95,7 @@ const GLYPH_CHEVRON_DOWN: char = '\u{E70D}';
 const GLYPH_CHEVRON_RIGHT: char = '\u{E76C}';
 const GLYPH_BACK: char = '\u{E72B}';
 const GLYPH_CHECK: char = '\u{E73E}';
+const GLYPH_SETTINGS: char = '\u{E713}';
 /// Opciones del menú de "Visualización": `CMD_VIEW` más la posición en `View::ALL`.
 const CMD_VIEW: u32 = 100;
 /// Apertura y cierre del panel: el cierre es algo más corto, como en Windows 11.
@@ -117,6 +118,8 @@ pub enum Hit {
     /// Vuelta de una categoría abierta a "Todo".
     CategoryBack,
     Power,
+    /// Botón de la configuración de GlassBar, junto al de energía.
+    Settings,
     PowerOption(Power),
     /// Clic fuera del menú abierto (energía o contextual): solo lo cierra.
     Outside,
@@ -138,6 +141,8 @@ pub enum Action {
     /// Copia un texto (el resultado de una operación).
     Copy(String),
     Power(Power),
+    /// Abre la configuración de GlassBar.
+    Settings,
     RunAsAdmin(AppEntry),
     OpenLocation(AppEntry),
     Pin(AppEntry),
@@ -998,6 +1003,7 @@ impl LauncherState {
                 self.query.clear();
                 self.reset_results();
             }
+            Hit::Settings => return Some(Action::Settings),
             Hit::Power => {
                 self.power_menu = true;
                 self.menu_opened = animations_enabled().then(Instant::now);
@@ -1249,6 +1255,12 @@ impl LauncherState {
     fn power_button() -> (f32, f32, f32) {
         (WIDTH - PAD - 36.0, FOOTER_Y + 14.0, 36.0)
     }
+    /// Configuración de GlassBar, a la izquierda del botón de energía: antes solo
+    /// se llegaba desde el clic derecho en la bandeja.
+    fn settings_button() -> (f32, f32, f32) {
+        let (px, py, ps) = Self::power_button();
+        (px - ps - 4.0, py, ps)
+    }
     /// Menú de energía: encima del botón y alineado con su borde derecho.
     fn power_menu_rect() -> (f32, f32, f32, f32) {
         let (px, py, ps) = Self::power_button();
@@ -1299,6 +1311,10 @@ impl LauncherState {
         let (px, py, ps) = Self::power_button();
         if within(px, py, ps, ps) {
             return Some(Hit::Power);
+        }
+        let (sx, sy, ss) = Self::settings_button();
+        if within(sx, sy, ss, ss) {
+            return Some(Hit::Settings);
         }
         if !(VIEW_TOP..VIEW_TOP + VIEW_H).contains(&y) {
             return None;
@@ -1384,6 +1400,17 @@ impl LauncherState {
             h / 2.0 * scale,
             scale * 0.75,
         );
+        // Línea de énfasis abajo, como el campo con el foco de Fluent: se escribe
+        // aquí en cuanto se abre el panel.
+        fill_rounded(
+            image,
+            crate::accent::current().light,
+            (x + h / 2.0) * scale,
+            (y + h - 2.0) * scale,
+            (w - h) * scale,
+            2.0 * scale,
+            scale,
+        );
         draw_magnifier(image, (x + 22.0) * scale, (y + h / 2.0) * scale, scale);
 
         // El texto va en una capa del ancho de su zona: si no cabe, se desplaza para
@@ -1416,7 +1443,14 @@ impl LauncherState {
         self.search_offset = offset / scale;
 
         if text.is_empty() {
-            draw_text_on_baseline(&mut layer, "Buscar aplicaciones", 0.0, baseline, size, 0.55);
+            draw_text_on_baseline(
+                &mut layer,
+                "Busca apps, archivos, ajustes o calcula",
+                0.0,
+                baseline,
+                size,
+                0.65,
+            );
         } else {
             if let Some((start, end)) = self.query.selection() {
                 let left = width_to(start) - offset + scale;
@@ -1877,6 +1911,26 @@ impl LauncherState {
             (px + ps / 2.0) * scale,
             (py + ps / 2.0) * scale,
             scale,
+        );
+        let (sx, sy, ss) = Self::settings_button();
+        if self.hovered == Some(Hit::Settings) || self.selection == Some(Hit::Settings) {
+            fill_rounded(
+                image,
+                [255, 255, 255, 22],
+                sx * scale,
+                sy * scale,
+                ss * scale,
+                ss * scale,
+                6.0 * scale,
+            );
+        }
+        crate::clock::draw_icon_aligned(
+            image,
+            GLYPH_SETTINGS,
+            (sx + ss / 2.0) * scale,
+            (sy + ss / 2.0) * scale,
+            15.0 * scale,
+            0.9,
         );
     }
 

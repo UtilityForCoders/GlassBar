@@ -1845,6 +1845,9 @@ unsafe extern "system" fn launcher_wndproc(
             launcher::Action::Uninstall => {
                 apps::open_uninstall();
             }
+            launcher::Action::Settings => {
+                with_app(|app| app.open_settings());
+            }
             launcher::Action::Jump(entry, item) => {
                 jumplist::open(&item, &entry.command);
             }
