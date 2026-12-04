@@ -81,9 +81,14 @@ impl TopBar {
         push(HoverTarget::Clock, clock, &mut right);
         // Centro de control: el idioma y los iconos de estado son un solo botón, que
         // abre el panel rápido (y desde él, el de idioma).
+        // El porcentaje de la batería acaba justo en su texto: lleva el mismo margen
+        // que el idioma a la izquierda, para que quede dentro de la cápsula.
+        let battery = self.status.battery_extra(STATUS_STEP, STATUS_ICON, TEXT);
+        let margin = if battery > 0.0 { TEXT_PAD } else { 0.0 };
         let status = self.language_width()
             + self.status.items().len() as f32 * STATUS_STEP
-            + self.status.battery_extra(STATUS_STEP, STATUS_ICON, TEXT);
+            + battery
+            + margin;
         push(HoverTarget::Status(0), status, &mut right);
         push(HoverTarget::Overflow, OVERFLOW_W, &mut right);
         tail.reverse();
