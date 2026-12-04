@@ -26,6 +26,12 @@ const FONT: f32 = 20.0;
 const ROW_FONT: f32 = 14.0;
 const DETAIL_FONT: f32 = 12.0;
 const ICON: f32 = 28.0;
+/// Pie con las teclas de cada acción, bajo los resultados: Ctrl+Enter ya existía
+/// pero nadie lo veía.
+const FOOTER_H: f32 = 30.0;
+const FOOTER_FONT: f32 = 11.5;
+/// Sin texto, las apps más usadas como sugerencia: el panel nunca está vacío.
+const SUGGESTIONS: usize = 5;
 /// El catálogo (lento de leer) se reutiliza entre aperturas durante este tiempo.
 const CATALOG_TTL: Duration = Duration::from_secs(120);
 /// Lo que pesa haber abierto una app desde GlassBar hace poco frente a cada
@@ -133,6 +139,8 @@ pub struct SpotlightState {
     scores: HashMap<String, u64>,
     pub query: TextField,
     results: Vec<Item>,
+    /// Los resultados son las sugerencias del campo vacío, no una búsqueda.
+    suggesting: bool,
     selected: usize,
     caret_on: bool,
     /// Desplazamiento del texto cuando no cabe, para que el cursor siempre se vea.
@@ -154,6 +162,7 @@ impl SpotlightState {
             scores: HashMap::new(),
             query: TextField::default(),
             results: Vec::new(),
+            suggesting: false,
             selected: 0,
             caret_on: true,
             offset: 0.0,
@@ -207,6 +216,12 @@ impl SpotlightState {
     }
     fn update_results(&mut self) {
         let text = self.query.text().to_string();
+        self.suggesting = text.trim().is_empty();
+        if self.suggesting {
+            self.results = self.suggestions().into_iter().map(Item::App).collect();
+            self.selected = 0;
+            return;
+        }
         let scores = &self.scores;
         let apps = rank(&self.apps, &text, |e| {
             scores.get(&e.command.to_lowercase()).copied().unwrap_or(0)
@@ -216,6 +231,21 @@ impl SpotlightState {
         .collect();
         self.results = compose(apps, crate::extras::search(&text, &self.files));
         self.selected = 0;
+    }
+    /// Las apps más usadas (según Windows y GlassBar), para el campo vacío. Sin
+    /// uso registrado no se sugiere nada.
+    fn suggestions(&self) -> Vec<AppEntry> {
+        let score = |e: &AppEntry| self.scores.get(&e.command.to_lowercase()).copied();
+        let mut used: Vec<(u64, &AppEntry)> = self
+            .apps
+            .iter()
+            .filter_map(|e| score(e).filter(|&s| s > 0).map(|s| (s, e)))
+            .collect();
+        used.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        used.into_iter()
+            .take(SUGGESTIONS)
+            .map(|(_, e)| e.clone())
+            .collect()
     }
     pub fn selected(&self) -> usize {
         self.selected
@@ -271,7 +301,7 @@ impl SpotlightState {
         if self.results.is_empty() {
             FIELD_H
         } else {
-            FIELD_H + LIST_PAD * 2.0 + self.results.len() as f32 * ROW_H
+            FIELD_H + LIST_PAD * 2.0 + self.results.len() as f32 * ROW_H + FOOTER_H
         }
     }
     /// Resultado bajo el punto (`x`, `y`), en coordenadas lógicas del panel.
@@ -361,6 +391,61 @@ impl SpotlightState {
         for index in 0..self.results.len() {
             self.draw_row(image, index, scale);
         }
+        self.draw_footer(image, height, scale);
+    }
+
+    /// Teclas de las acciones, en el pie: se descubren sin leer la documentación.
+    fn draw_footer(&self, image: &mut Pixmap, height: f32, scale: f32) {
+        let top = height - FOOTER_H;
+        fill_rounded(
+            image,
+            [255, 255, 255, 20],
+            scale,
+            top * scale,
+            (WIDTH - 2.0) * scale,
+            scale.max(1.0),
+            0.0,
+        );
+        let hints: &[(&str, &str)] = if self.suggesting {
+            &[("↑ ↓", "moverse"), ("Enter", "abrir"), ("Esc", "cerrar")]
+        } else {
+            &[
+                ("↑ ↓", "moverse"),
+                ("Enter", "abrir"),
+                ("Ctrl+Enter", "mostrar en carpeta"),
+                ("Esc", "cerrar"),
+            ]
+        };
+        let size = FOOTER_FONT * scale;
+        let (ascent, descent) = line_metrics(size);
+        let cy = (top + FOOTER_H / 2.0) * scale;
+        let baseline = (cy - (ascent + descent) / 2.0 + ascent).round();
+        let mut x = 18.0 * scale;
+        for (keys, what) in hints {
+            // La tecla en una cápsula con borde, como una tecla; su acción al lado.
+            let key_w = text_width(keys, size) + 10.0 * scale;
+            crate::apps::stroke_rounded(
+                image,
+                [255, 255, 255, 70],
+                x,
+                cy - 9.0 * scale,
+                key_w,
+                18.0 * scale,
+                4.0 * scale,
+                scale * 0.75,
+            );
+            crate::clock::draw_text_semibold_on_baseline(
+                image,
+                keys,
+                x + 5.0 * scale,
+                baseline,
+                size,
+                0.9,
+            );
+            x += key_w + 6.0 * scale;
+            draw_text_on_baseline(image, what, x, baseline, size, 0.72);
+            x += text_width(what, size) + 16.0 * scale;
+        }
     }
 
     fn draw_field(&mut self, image: &mut Pixmap, scale: f32) {
@@ -394,11 +479,11 @@ impl SpotlightState {
         if text.is_empty() {
             draw_text_on_baseline(
                 &mut layer,
-                "Buscar apps, archivos y más",
+                "Buscar apps, archivos, ajustes o calcular",
                 0.0,
                 baseline,
                 size,
-                0.45,
+                0.6,
             );
         } else {
             if let Some((start, end)) = self.query.selection() {
@@ -439,14 +524,27 @@ impl SpotlightState {
     fn draw_row(&mut self, image: &mut Pixmap, index: usize, scale: f32) {
         let y = FIELD_H + LIST_PAD + index as f32 * ROW_H;
         if index == self.selected {
+            // Gris claro con contorno de énfasis: el texto blanco se lee igual que
+            // en las demás filas y el contorno marca lo que abre Enter.
+            let (x, w) = (LIST_PAD * scale, (WIDTH - LIST_PAD * 2.0) * scale);
             fill_rounded(
                 image,
-                crate::accent::with_alpha(crate::accent::current().light, 90),
-                LIST_PAD * scale,
+                [255, 255, 255, 26],
+                x,
                 y * scale,
-                (WIDTH - LIST_PAD * 2.0) * scale,
+                w,
                 ROW_H * scale,
                 8.0 * scale,
+            );
+            stroke_rounded(
+                image,
+                crate::accent::current().light,
+                x + scale,
+                (y + 1.0) * scale,
+                w - 2.0 * scale,
+                (ROW_H - 2.0) * scale,
+                7.0 * scale,
+                scale * 2.0,
             );
         }
         let item = self.results[index].clone();
@@ -468,6 +566,8 @@ impl SpotlightState {
             None => self.draw_entry_icon(image, item.entry(), icon_x, cy - ICON / 2.0, scale),
         }
         let detail = match &item {
+            Item::App(_) if self.suggesting && index == 0 => "Más usada",
+            Item::App(_) if self.suggesting => "Sugerencia",
             Item::App(_) => "Aplicación",
             Item::Extra(extra) if index == self.selected && extra.kind == Kind::Calc => {
                 "Enter copia el resultado"
@@ -479,7 +579,7 @@ impl SpotlightState {
         let right = (WIDTH - 22.0) * scale;
         let (ascent, descent) = line_metrics(detail_size);
         let baseline = (cy * scale - (ascent + descent) / 2.0 + ascent).round();
-        draw_text_on_baseline(image, detail, right - detail_w, baseline, detail_size, 0.55);
+        draw_text_on_baseline(image, detail, right - detail_w, baseline, detail_size, 0.72);
 
         let size = ROW_FONT * scale;
         let x = (icon_x + ICON + 14.0) * scale;
