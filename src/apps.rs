@@ -49,6 +49,8 @@ pub struct AppItem {
     pub windows: Vec<isize>,
     /// Alguna de sus ventanas pide atención (ver `attention`).
     pub attention: bool,
+    /// Una de sus ventanas es la ventana activa (ver `mark_active`).
+    pub active: bool,
     /// Para las apps de Store abiertas sin anclar: su ruta de AppsFolder, con la que
     /// se abren (su .exe no se puede abrir directamente).
     shell_path: Option<String>,
@@ -93,6 +95,7 @@ impl AppItem {
             window: None,
             windows: Vec::new(),
             attention: false,
+            active: false,
             shell_path: None,
             hover_spring: Spring::new(1.0, 260.0, 18.0),
             press_spring: Spring::new(1.0, 340.0, 20.0),
@@ -156,6 +159,7 @@ impl AppItem {
             window: Some(window.hwnd),
             windows: vec![window.hwnd],
             attention: false,
+            active: false,
             shell_path,
             hover_spring: Spring::new(1.0, 260.0, 18.0),
             press_spring: Spring::new(1.0, 340.0, 20.0),
@@ -678,11 +682,25 @@ fn assign_windows(windows: &[OpenWindow], pinned: &mut [AppItem], open: &mut Vec
         }
         open.push(AppItem::open(w));
     }
+    mark_active(pinned, open);
     before.len() != open.len()
         || before
             .iter()
             .zip(open.iter())
             .any(|(b, a)| !b.eq_ignore_ascii_case(&a.key))
+}
+
+/// Marca la app de la ventana activa, la que el dock señala con la línea de
+/// énfasis. Devuelve `true` si cambió.
+pub fn mark_active(pinned: &mut [AppItem], open: &mut [AppItem]) -> bool {
+    let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+    let mut changed = false;
+    for app in pinned.iter_mut().chain(open.iter_mut()) {
+        let active = foreground != 0 && app.windows.contains(&foreground);
+        changed |= app.active != active;
+        app.active = active;
+    }
+    changed
 }
 
 /// Ventanas que la barra nativa mostraría, de la más reciente a la más antigua.

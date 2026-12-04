@@ -8,9 +8,10 @@ use crate::apps::{fill_rounded, stroke_rounded};
 use crate::audio::Mixer;
 use crate::bluetooth::{Device, Kind};
 use crate::clock::{
-    draw_icon_aligned, draw_text, draw_text_on_baseline, draw_text_semibold, fit_text,
-    line_metrics, text_width,
+    draw_icon_aligned, draw_text, draw_text_on_baseline, draw_text_semibold,
+    draw_text_semibold_on_baseline, fit_semibold_text, fit_text, line_metrics, text_width,
 };
+use crate::media::Button as MediaButton;
 use crate::status::{draw_battery, volume_glyph, Battery, Volume};
 use crate::system::{Radio, Snapshot};
 use crate::textfield::TextField;
@@ -26,15 +27,17 @@ const TILE_Y: f32 = 16.0;
 const TILE_H: f32 = 60.0;
 const TILE_GAP: f32 = 12.0;
 const TILE_W: f32 = (WIDTH - PAD * 2.0 - TILE_GAP) / 2.0;
-/// Fila de luz nocturna, modo avión y ahorro de batería: botones con su nombre
-/// debajo, como en Windows 11.
+/// Fila de luz nocturna, modo avión y ahorro de batería: botones con el icono
+/// arriba y el nombre dentro, así todo el botón se pulsa y el nombre se lee igual
+/// sin cristal.
 const TOGGLE_Y: f32 = 88.0;
-const TOGGLE_H: f32 = 48.0;
+const TOGGLE_H: f32 = 72.0;
 const TOGGLE_W: f32 = (WIDTH - PAD * 2.0 - TILE_GAP * 2.0) / 3.0;
-/// Línea base del nombre bajo cada botón.
-const TOGGLE_LABEL_Y: f32 = TOGGLE_Y + TOGGLE_H + 18.0;
-/// Línea base de la nota bajo el nombre (por qué no está disponible).
-const TOGGLE_NOTE_Y: f32 = TOGGLE_LABEL_Y + 15.0;
+/// Centro del icono, línea base del nombre y de la nota (por qué no está
+/// disponible), dentro del botón.
+const TOGGLE_ICON_Y: f32 = TOGGLE_Y + 22.0;
+const TOGGLE_LABEL_Y: f32 = TOGGLE_Y + 50.0;
+const TOGGLE_NOTE_Y: f32 = TOGGLE_LABEL_Y + 14.0;
 /// Centro vertical de las filas de brillo y volumen.
 const BRIGHTNESS_Y: f32 = 196.0;
 const VOLUME_Y: f32 = 244.0;
@@ -49,6 +52,10 @@ const AUDIO_BUTTON: f32 = 28.0;
 const APP_SLIDER_X: f32 = PAD + 64.0;
 const APP_SLIDER_W: f32 = WIDTH - PAD - 44.0 - APP_SLIDER_X;
 const FOOTER_Y: f32 = 280.0;
+/// Tarjeta de lo que suena, entre el volumen y el pie; solo si hay algo.
+const MEDIA_H: f32 = 76.0;
+const MEDIA_ART: f32 = 40.0;
+const MEDIA_BUTTON: f32 = 32.0;
 const MORE_W: f32 = 112.0;
 fn background() -> [u8; 4] {
     crate::glass::panel()
@@ -164,6 +171,8 @@ pub enum Hit {
     Scrollbar,
     /// Barra del volumen de una aplicación (por su posición), en la vista de audio.
     AppVolume(usize),
+    /// Botón de los controles de lo que suena.
+    Media(MediaButton),
 }
 
 #[derive(Default)]
@@ -236,14 +245,34 @@ fn audio_button_rect() -> (f32, f32, f32, f32) {
         AUDIO_BUTTON,
     )
 }
-fn more_rect() -> (f32, f32, f32, f32) {
-    (WIDTH - PAD - MORE_W, FOOTER_Y + 8.0, MORE_W, 32.0)
+/// "Más opciones", en el pie que empieza en `footer`.
+fn more_rect(footer: f32) -> (f32, f32, f32, f32) {
+    (WIDTH - PAD - MORE_W, footer + 8.0, MORE_W, 32.0)
 }
 /// Botón del idioma, a la izquierda de "Más opciones": icono del teclado y el idioma.
-fn language_rect(language: &str) -> (f32, f32, f32, f32) {
+fn language_rect(language: &str, footer: f32) -> (f32, f32, f32, f32) {
     let width = text_width(language, 13.0) + 40.0;
-    let (x, y, _, h) = more_rect();
+    let (x, y, _, h) = more_rect(footer);
     (x - 6.0 - width, y, width, h)
+}
+/// Tarjeta de lo que suena: justo donde empezaría el pie sin ella.
+fn media_card() -> (f32, f32, f32, f32) {
+    (PAD, FOOTER_Y + 2.0, WIDTH - PAD * 2.0, MEDIA_H - 12.0)
+}
+/// Botones de la música, a la derecha de la tarjeta: anterior, reproducir y siguiente.
+fn media_button_rect(button: MediaButton) -> (f32, f32, f32, f32) {
+    let (x, y, w, h) = media_card();
+    let index = MediaButton::ALL
+        .iter()
+        .position(|b| *b == button)
+        .unwrap_or(0);
+    let left = x + w - 8.0 - MEDIA_BUTTON * (MediaButton::ALL.len() - index) as f32;
+    (
+        left,
+        y + (h - MEDIA_BUTTON) / 2.0,
+        MEDIA_BUTTON,
+        MEDIA_BUTTON,
+    )
 }
 fn row_y(slider: Slider) -> f32 {
     match slider {
@@ -271,9 +300,29 @@ impl QuickState {
     /// Alto del panel en la vista actual.
     pub fn height(&self) -> f32 {
         match self.view {
-            View::Main => HEIGHT,
+            View::Main => HEIGHT + self.media_height(),
             View::List(_) | View::Audio => LIST_HEIGHT,
         }
+    }
+    /// Lo que ocupa la tarjeta de la música (nada si no suena nada).
+    fn media_height(&self) -> f32 {
+        if self.system.media.is_some() {
+            MEDIA_H
+        } else {
+            0.0
+        }
+    }
+    /// Borde superior del pie de la vista principal, debajo de la música.
+    fn footer_y(&self) -> f32 {
+        FOOTER_Y + self.media_height()
+    }
+    /// Si el botón de la música se puede pulsar ahora.
+    fn media_enabled(&self, button: MediaButton) -> bool {
+        self.system.media.as_ref().is_some_and(|m| match button {
+            MediaButton::Previous => m.can_previous,
+            MediaButton::PlayPause => true,
+            MediaButton::Next => m.can_next,
+        })
     }
     pub fn mixer(&self) -> &Mixer {
         &self.system.audio
@@ -484,6 +533,11 @@ impl QuickState {
             order.push(Hit::Slider(Slider::Volume));
         }
         order.push(Hit::AudioList);
+        for button in MediaButton::ALL {
+            if self.media_enabled(button) {
+                order.push(Hit::Media(button));
+            }
+        }
         if self.language.is_some() {
             order.push(Hit::Language);
         }
@@ -709,7 +763,7 @@ impl QuickState {
         }
         for toggle in Toggle::ALL {
             // Con su nombre: pulsarlo también vale, como en Windows.
-            let height = TOGGLE_LABEL_Y + 6.0 - TOGGLE_Y;
+            let height = TOGGLE_H;
             if self.system.toggle(toggle).is_some()
                 && within(toggle_x(toggle), TOGGLE_Y, TOGGLE_W, height)
             {
@@ -733,11 +787,18 @@ impl QuickState {
                 return Some(Hit::Slider(slider));
             }
         }
-        let (mx, my, mw, mh) = more_rect();
+        for button in MediaButton::ALL {
+            let (bx, by, bw, bh) = media_button_rect(button);
+            if self.media_enabled(button) && within(bx, by, bw, bh) {
+                return Some(Hit::Media(button));
+            }
+        }
+        let footer = self.footer_y();
+        let (mx, my, mw, mh) = more_rect(footer);
         if within(mx, my, mw, mh) {
             return Some(Hit::More);
         }
-        let (lx, ly, lw, lh) = language_rect(self.language.as_deref()?);
+        let (lx, ly, lw, lh) = language_rect(self.language.as_deref()?, footer);
         within(lx, ly, lw, lh).then_some(Hit::Language)
     }
 
@@ -756,7 +817,7 @@ impl QuickState {
 
     pub fn draw(&self, image: &mut Pixmap, scale: f32) {
         let footer_y = match self.view {
-            View::Main => FOOTER_Y,
+            View::Main => self.footer_y(),
             View::List(_) | View::Audio => LIST_FOOTER_Y,
         };
         self.draw_chrome(image, footer_y, scale);
@@ -771,7 +832,86 @@ impl QuickState {
         }
         self.draw_slider(image, Slider::Brightness, scale);
         self.draw_slider(image, Slider::Volume, scale);
+        self.draw_media(image, scale);
         self.draw_footer(image, scale);
+    }
+    /// Lo que suena: un recuadro con la nota musical, el título y el artista (o la
+    /// app), y los botones anterior, reproducir o pausar, y siguiente.
+    fn draw_media(&self, image: &mut Pixmap, scale: f32) {
+        let Some(media) = &self.system.media else {
+            return;
+        };
+        let s = |v: f32| v * scale;
+        let (x, y, w, h) = media_card();
+        fill_rounded(image, [255, 255, 255, 12], s(x), s(y), s(w), s(h), s(8.0));
+        let cy = y + h / 2.0;
+        let art = x + 12.0;
+        fill_rounded(
+            image,
+            crate::accent::current().dark,
+            s(art),
+            s(cy - MEDIA_ART / 2.0),
+            s(MEDIA_ART),
+            s(MEDIA_ART),
+            s(8.0),
+        );
+        draw_icon_aligned(
+            image,
+            '\u{EC4F}',
+            s(art + MEDIA_ART / 2.0),
+            s(cy),
+            s(18.0),
+            1.0,
+        );
+        let left = art + MEDIA_ART + 12.0;
+        let (buttons, _, _, _) = media_button_rect(MediaButton::Previous);
+        let room = s(buttons - 6.0 - left);
+        let size = s(13.0);
+        let title = fit_semibold_text(&media.title, size, room);
+        draw_text_semibold_on_baseline(image, &title, s(left), s(cy - 3.0), size, 1.0);
+        let detail = match (media.artist.is_empty(), media.app.is_empty()) {
+            (false, _) => media.artist.clone(),
+            (true, false) => media.app.clone(),
+            (true, true) => "Reproduciendo".to_string(),
+        };
+        let small = s(11.5);
+        let detail = fit_text(&detail, small, room);
+        draw_text_on_baseline(image, &detail, s(left), s(cy + 14.0), small, 0.7);
+        for button in MediaButton::ALL {
+            let (bx, by, bw, bh) = media_button_rect(button);
+            let enabled = self.media_enabled(button);
+            if enabled && self.hovered == Some(Hit::Media(button)) {
+                fill_rounded(
+                    image,
+                    [255, 255, 255, 22],
+                    s(bx),
+                    s(by),
+                    s(bw),
+                    s(bh),
+                    s(bh / 2.0),
+                );
+            }
+            let glyph = match button {
+                MediaButton::Previous => '\u{E892}',
+                MediaButton::PlayPause if media.playing => '\u{E769}',
+                MediaButton::PlayPause => '\u{E768}',
+                MediaButton::Next => '\u{E893}',
+            };
+            let opacity = if enabled { 0.95 } else { 0.35 };
+            let size = if button == MediaButton::PlayPause {
+                16.0
+            } else {
+                13.0
+            };
+            draw_icon_aligned(
+                image,
+                glyph,
+                s(bx + bw / 2.0),
+                s(by + bh / 2.0),
+                s(size),
+                opacity,
+            );
+        }
     }
     /// Fondo, borde y pie (más oscuro desde `footer_y`), comunes a las dos vistas.
     fn draw_chrome(&self, image: &mut Pixmap, footer_y: f32, scale: f32) {
@@ -926,8 +1066,7 @@ impl QuickState {
     /// batería no se puede encender con el cargador conectado.
     fn toggle_note(&self, toggle: Toggle) -> Option<&'static str> {
         let plugged = self.battery.is_some_and(|b| b.plugged);
-        (toggle == Toggle::Saver && self.system.saver.is_none() && plugged)
-            .then_some("Con el cargador")
+        (toggle == Toggle::Saver && self.system.saver.is_none() && plugged).then_some("Cargando")
     }
 
     /// Botón cuadrado de luz nocturna, modo avión o ahorro de batería, con su nombre
@@ -965,39 +1104,48 @@ impl QuickState {
                 scale * 0.75,
             );
         }
-        let faded = if state.is_none() { 0.45 } else { 1.0 };
+        // No disponible: más visible que antes (0.45 no llegaba a 4.5:1) y con el
+        // motivo dentro del botón, en lugar de un gris casi ilegible debajo.
+        let faded = if state.is_none() { 0.6 } else { 1.0 };
+        let note = self.toggle_note(toggle);
+        let icon_y = if note.is_some() {
+            TOGGLE_ICON_Y - 4.0
+        } else {
+            TOGGLE_ICON_Y
+        };
         draw_icon_aligned(
             image,
             toggle_glyph(toggle),
             (x + TOGGLE_W / 2.0) * scale,
-            (y + TOGGLE_H / 2.0) * scale,
+            icon_y * scale,
             16.0 * scale,
             faded,
         );
         let size = 12.0 * scale;
-        let label = fit_text(
-            toggle_label(toggle),
-            size,
-            (TOGGLE_W + TILE_GAP - 4.0) * scale,
-        );
+        let label = fit_text(toggle_label(toggle), size, (TOGGLE_W - 8.0) * scale);
+        let label_y = if note.is_some() {
+            TOGGLE_LABEL_Y - 6.0
+        } else {
+            TOGGLE_LABEL_Y
+        };
         draw_text_on_baseline(
             image,
             &label,
             (x + TOGGLE_W / 2.0) * scale - text_width(&label, size) / 2.0,
-            TOGGLE_LABEL_Y * scale,
+            label_y * scale,
             size,
-            0.85 * faded,
+            0.95 * faded,
         );
-        if let Some(note) = self.toggle_note(toggle) {
-            let size = 10.5 * scale;
-            let note = fit_text(note, size, (TOGGLE_W + TILE_GAP - 4.0) * scale);
+        if let Some(note) = note {
+            let size = 11.0 * scale;
+            let note = fit_text(note, size, (TOGGLE_W - 8.0) * scale);
             draw_text_on_baseline(
                 image,
                 &note,
                 (x + TOGGLE_W / 2.0) * scale - text_width(&note, size) / 2.0,
-                TOGGLE_NOTE_Y * scale,
+                (TOGGLE_NOTE_Y - 6.0) * scale,
                 size,
-                0.6,
+                0.75,
             );
         }
     }
@@ -1867,17 +2015,18 @@ impl QuickState {
     }
 
     fn draw_footer(&self, image: &mut Pixmap, scale: f32) {
-        let cy = FOOTER_Y + (HEIGHT - FOOTER_Y) / 2.0;
+        let footer = self.footer_y();
+        let cy = footer + (HEIGHT - FOOTER_Y) / 2.0;
         // Los textos del pie se apoyan en una línea base centrada en la fila, para que
         // queden a la altura de los iconos sin importar las letras que lleven.
         let size = 13.0 * scale;
         let (ascent, descent) = line_metrics(size);
         let baseline = cy * scale + (ascent - descent) / 2.0;
-        let (x, y, w, h) = more_rect();
+        let (x, y, w, h) = more_rect(footer);
         // Lo que va a la izquierda del pie no pasa de aquí.
         let mut limit = x;
         if let Some(language) = &self.language {
-            let (lx, ly, lw, lh) = language_rect(language);
+            let (lx, ly, lw, lh) = language_rect(language, footer);
             limit = lx;
             if self.hovered == Some(Hit::Language) {
                 fill_rounded(
@@ -2080,7 +2229,7 @@ mod tests {
             Some(Hit::Slider(Slider::Volume))
         );
         assert_eq!(quick.hit_test(PAD + 16.0, VOLUME_Y), Some(Hit::Mute));
-        let (mx, my, mw, mh) = more_rect();
+        let (mx, my, mw, mh) = more_rect(FOOTER_Y);
         assert_eq!(
             quick.hit_test(mx + mw / 2.0, my + mh / 2.0),
             Some(Hit::More)
@@ -2124,7 +2273,7 @@ mod tests {
             let cx = toggle_x(toggle) + TOGGLE_W / 2.0;
             let hit = Some(Hit::Toggle(toggle));
             assert_eq!(quick.hit_test(cx, TOGGLE_Y + TOGGLE_H / 2.0), hit);
-            assert_eq!(quick.hit_test(cx, TOGGLE_LABEL_Y - 4.0), hit);
+            assert_eq!(quick.hit_test(cx, TOGGLE_LABEL_Y), hit);
         }
         // Entre dos botones no hay ninguno.
         let gap = toggle_x(Toggle::Airplane) - TILE_GAP / 2.0;
@@ -2139,7 +2288,7 @@ mod tests {
             Some(Hit::Slider(Slider::Brightness))
         );
         // Ni la nota bajo el nombre.
-        const { assert!(TOGGLE_NOTE_Y + 4.0 < BRIGHTNESS_Y - ROW_H / 2.0) };
+        const { assert!(TOGGLE_Y + TOGGLE_H + 4.0 < BRIGHTNESS_Y - ROW_H / 2.0) };
     }
 
     #[test]
@@ -2164,7 +2313,7 @@ mod tests {
             charging: true,
             remaining: None,
         });
-        assert_eq!(quick.toggle_note(Toggle::Saver), Some("Con el cargador"));
+        assert_eq!(quick.toggle_note(Toggle::Saver), Some("Cargando"));
         assert_eq!(quick.toggle_note(Toggle::Airplane), None);
         quick.battery = Some(Battery {
             plugged: false,
@@ -2467,6 +2616,49 @@ mod tests {
         assert_eq!(quick.audio_rows()[1], AudioRow::Error);
         let center = LIST_Y + quick.row_top(1) + quick.row_height(1) / 2.0;
         assert_eq!(quick.hit_test(WIDTH / 2.0, center), None);
+    }
+
+    #[test]
+    fn music_card_appears_only_while_something_plays() {
+        let mut quick = QuickState::default();
+        assert_eq!(quick.height(), HEIGHT);
+        let (px, py, pw, ph) = media_button_rect(MediaButton::PlayPause);
+        let (cx, cy) = (px + pw / 2.0, py + ph / 2.0);
+        assert_ne!(
+            quick.hit_test(cx, cy),
+            Some(Hit::Media(MediaButton::PlayPause))
+        );
+        quick.system.media = Some(crate::media::Media {
+            title: "Canción".into(),
+            app: "Spotify".into(),
+            playing: true,
+            can_previous: false,
+            can_next: true,
+            ..Default::default()
+        });
+        // El panel crece y el pie baja lo que ocupa la tarjeta.
+        assert_eq!(quick.height(), HEIGHT + MEDIA_H);
+        assert_eq!(
+            quick.hit_test(cx, cy),
+            Some(Hit::Media(MediaButton::PlayPause))
+        );
+        let (mx, my, mw, mh) = more_rect(quick.footer_y());
+        assert!(my + mh <= quick.height());
+        assert_eq!(
+            quick.hit_test(mx + mw / 2.0, my + mh / 2.0),
+            Some(Hit::More)
+        );
+        // "Anterior" no se puede pulsar si la app no lo permite.
+        let (bx, by, _, _) = media_button_rect(MediaButton::Previous);
+        assert_eq!(quick.hit_test(bx + 4.0, by + 4.0), None);
+        let order = quick.focus_order();
+        assert!(order.contains(&Hit::Media(MediaButton::Next)));
+        assert!(!order.contains(&Hit::Media(MediaButton::Previous)));
+        // Los botones quedan dentro de la tarjeta, a la derecha.
+        let (x, y, w, h) = media_card();
+        assert!(bx > x + w / 2.0 && px + pw <= x + w && py >= y && py + ph <= y + h);
+        let mut image = Pixmap::new(WIDTH as u32, quick.height() as u32).unwrap();
+        quick.draw(&mut image, 1.0);
     }
 
     #[test]

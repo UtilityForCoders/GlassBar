@@ -26,6 +26,15 @@ const FONT: f32 = 20.0;
 const ROW_FONT: f32 = 14.0;
 const DETAIL_FONT: f32 = 12.0;
 const ICON: f32 = 28.0;
+/// Pie con las teclas de cada acción, bajo los resultados: Ctrl+Enter ya existía
+/// pero nadie lo veía.
+const FOOTER_H: f32 = 30.0;
+const FOOTER_FONT: f32 = 11.5;
+/// Título de cada grupo de resultados (Apps, Configuración, Archivos…).
+const SECTION_H: f32 = 24.0;
+const SECTION_FONT: f32 = 11.0;
+/// Sin texto, las apps más usadas como sugerencia: el panel nunca está vacío.
+const SUGGESTIONS: usize = 5;
 /// El catálogo (lento de leer) se reutiliza entre aperturas durante este tiempo.
 const CATALOG_TTL: Duration = Duration::from_secs(120);
 /// Lo que pesa haber abierto una app desde GlassBar hace poco frente a cada
@@ -133,6 +142,8 @@ pub struct SpotlightState {
     scores: HashMap<String, u64>,
     pub query: TextField,
     results: Vec<Item>,
+    /// Los resultados son las sugerencias del campo vacío, no una búsqueda.
+    suggesting: bool,
     selected: usize,
     caret_on: bool,
     /// Desplazamiento del texto cuando no cabe, para que el cursor siempre se vea.
@@ -154,6 +165,7 @@ impl SpotlightState {
             scores: HashMap::new(),
             query: TextField::default(),
             results: Vec::new(),
+            suggesting: false,
             selected: 0,
             caret_on: true,
             offset: 0.0,
@@ -207,6 +219,12 @@ impl SpotlightState {
     }
     fn update_results(&mut self) {
         let text = self.query.text().to_string();
+        self.suggesting = text.trim().is_empty();
+        if self.suggesting {
+            self.results = self.suggestions().into_iter().map(Item::App).collect();
+            self.selected = 0;
+            return;
+        }
         let scores = &self.scores;
         let apps = rank(&self.apps, &text, |e| {
             scores.get(&e.command.to_lowercase()).copied().unwrap_or(0)
@@ -216,6 +234,21 @@ impl SpotlightState {
         .collect();
         self.results = compose(apps, crate::extras::search(&text, &self.files));
         self.selected = 0;
+    }
+    /// Las apps más usadas (según Windows y GlassBar), para el campo vacío. Sin
+    /// uso registrado no se sugiere nada.
+    fn suggestions(&self) -> Vec<AppEntry> {
+        let score = |e: &AppEntry| self.scores.get(&e.command.to_lowercase()).copied();
+        let mut used: Vec<(u64, &AppEntry)> = self
+            .apps
+            .iter()
+            .filter_map(|e| score(e).filter(|&s| s > 0).map(|s| (s, e)))
+            .collect();
+        used.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        used.into_iter()
+            .take(SUGGESTIONS)
+            .map(|(_, e)| e.clone())
+            .collect()
     }
     pub fn selected(&self) -> usize {
         self.selected
@@ -268,20 +301,88 @@ impl SpotlightState {
 
     /// Alto lógico del panel: el campo y, si hay resultados, su lista.
     pub fn height(&self) -> f32 {
-        if self.results.is_empty() {
-            FIELD_H
-        } else {
-            FIELD_H + LIST_PAD * 2.0 + self.results.len() as f32 * ROW_H
+        match self.rows().last() {
+            None => FIELD_H,
+            Some(&(top, _)) => top + ROW_H + LIST_PAD + FOOTER_H,
         }
+    }
+    /// Grupo del resultado `index`: el primero va solo como mejor resultado (o
+    /// resultado de la operación), y los demás por su tipo.
+    fn section(&self, index: usize) -> &'static str {
+        let Some(item) = self.results.get(index) else {
+            return "";
+        };
+        if self.suggesting {
+            return "Más usadas";
+        }
+        match item {
+            Item::Extra(extra) if extra.kind == Kind::Calc => "Resultado",
+            _ if index == 0 => "Mejor resultado",
+            Item::App(_) => "Apps",
+            Item::Extra(extra) => extra.kind.header(),
+        }
+    }
+    /// Borde de arriba de cada fila y si abre un grupo (lleva su título encima).
+    fn rows(&self) -> Vec<(f32, bool)> {
+        let mut top = FIELD_H + LIST_PAD;
+        let mut previous = None;
+        (0..self.results.len())
+            .map(|index| {
+                let section = self.section(index);
+                let opens = previous != Some(section);
+                if opens {
+                    top += SECTION_H;
+                }
+                previous = Some(section);
+                let row = (top, opens);
+                top += ROW_H;
+                row
+            })
+            .collect()
     }
     /// Resultado bajo el punto (`x`, `y`), en coordenadas lógicas del panel.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<usize> {
-        let top = FIELD_H + LIST_PAD;
-        if !(0.0..WIDTH).contains(&x) || y < top {
+        if !(0.0..WIDTH).contains(&x) {
             return None;
         }
-        let index = ((y - top) / ROW_H) as usize;
-        (index < self.results.len()).then_some(index)
+        self.rows()
+            .iter()
+            .position(|&(top, _)| (top..top + ROW_H).contains(&y))
+    }
+    /// Lo que falta del nombre del mejor resultado tras lo escrito, para
+    /// completarlo con Tab (se dibuja en gris tras el cursor).
+    pub fn completion(&self) -> Option<String> {
+        let text = self.query.text();
+        if self.suggesting
+            || text.is_empty()
+            || self.query.selection().is_some()
+            || self.query.caret() != text.chars().count()
+        {
+            return None;
+        }
+        let Some(Item::App(entry)) = self.results.first() else {
+            return None;
+        };
+        let typed = text.chars().count();
+        let head: String = entry.name.chars().take(typed).collect();
+        (head.to_lowercase() == text.to_lowercase() && entry.name.chars().count() > typed)
+            .then(|| entry.name.chars().skip(typed).collect())
+    }
+    /// Tab: completa el nombre del mejor resultado, con sus mayúsculas. Devuelve
+    /// si cambió algo.
+    pub fn complete(&mut self) -> bool {
+        if self.completion().is_none() {
+            return false;
+        }
+        let Some(Item::App(entry)) = self.results.first() else {
+            return false;
+        };
+        let name = entry.name.clone();
+        self.edit(|field| {
+            field.clear();
+            field.insert(&name);
+        });
+        true
     }
     pub fn over_text(&self, x: f32, y: f32) -> bool {
         (TEXT_X..TEXT_X + TEXT_W).contains(&x) && (0.0..FIELD_H).contains(&y)
@@ -358,8 +459,80 @@ impl SpotlightState {
             scale.max(1.0),
             0.0,
         );
-        for index in 0..self.results.len() {
-            self.draw_row(image, index, scale);
+        for (index, (top, opens)) in self.rows().into_iter().enumerate() {
+            if opens {
+                let size = SECTION_FONT * scale;
+                let (ascent, descent) = line_metrics(size);
+                let cy = (top - SECTION_H / 2.0 + 2.0) * scale;
+                crate::clock::draw_text_semibold_on_baseline(
+                    image,
+                    &self.section(index).to_uppercase(),
+                    18.0 * scale,
+                    (cy - (ascent + descent) / 2.0 + ascent).round(),
+                    size,
+                    0.72,
+                );
+            }
+            self.draw_row(image, index, top, scale);
+        }
+        self.draw_footer(image, height, scale);
+    }
+
+    /// Teclas de las acciones, en el pie: se descubren sin leer la documentación.
+    fn draw_footer(&self, image: &mut Pixmap, height: f32, scale: f32) {
+        let top = height - FOOTER_H;
+        fill_rounded(
+            image,
+            [255, 255, 255, 20],
+            scale,
+            top * scale,
+            (WIDTH - 2.0) * scale,
+            scale.max(1.0),
+            0.0,
+        );
+        let mut hints = vec![("↑ ↓", "moverse"), ("Enter", "abrir")];
+        // Solo las apps y los archivos se pueden mostrar en su carpeta.
+        let revealable = match self.results.get(self.selected) {
+            Some(Item::App(_)) => true,
+            Some(Item::Extra(extra)) => extra.kind == Kind::File,
+            None => false,
+        };
+        if !self.suggesting && revealable {
+            hints.push(("Ctrl+Enter", "mostrar en carpeta"));
+        }
+        if self.completion().is_some() {
+            hints.push(("Tab", "completar"));
+        }
+        hints.push(("Esc", "cerrar"));
+        let size = FOOTER_FONT * scale;
+        let (ascent, descent) = line_metrics(size);
+        let cy = (top + FOOTER_H / 2.0) * scale;
+        let baseline = (cy - (ascent + descent) / 2.0 + ascent).round();
+        let mut x = 18.0 * scale;
+        for (keys, what) in &hints {
+            // La tecla en una cápsula con borde, como una tecla; su acción al lado.
+            let key_w = text_width(keys, size) + 10.0 * scale;
+            crate::apps::stroke_rounded(
+                image,
+                [255, 255, 255, 70],
+                x,
+                cy - 9.0 * scale,
+                key_w,
+                18.0 * scale,
+                4.0 * scale,
+                scale * 0.75,
+            );
+            crate::clock::draw_text_semibold_on_baseline(
+                image,
+                keys,
+                x + 5.0 * scale,
+                baseline,
+                size,
+                0.9,
+            );
+            x += key_w + 6.0 * scale;
+            draw_text_on_baseline(image, what, x, baseline, size, 0.72);
+            x += text_width(what, size) + 16.0 * scale;
         }
     }
 
@@ -394,11 +567,11 @@ impl SpotlightState {
         if text.is_empty() {
             draw_text_on_baseline(
                 &mut layer,
-                "Buscar apps, archivos y más",
+                "Buscar apps, archivos, ajustes o calcular",
                 0.0,
                 baseline,
                 size,
-                0.45,
+                0.6,
             );
         } else {
             if let Some((start, end)) = self.query.selection() {
@@ -414,6 +587,10 @@ impl SpotlightState {
                 );
             }
             draw_text_on_baseline(&mut layer, text, -offset, baseline, size, 1.0);
+            if let Some(rest) = self.completion() {
+                let after = text_width(text, size) - offset;
+                draw_text_on_baseline(&mut layer, &rest, after, baseline, size, 0.5);
+            }
         }
         if self.query.selection().is_none() && self.caret_on {
             fill_rounded(
@@ -436,17 +613,29 @@ impl SpotlightState {
         );
     }
 
-    fn draw_row(&mut self, image: &mut Pixmap, index: usize, scale: f32) {
-        let y = FIELD_H + LIST_PAD + index as f32 * ROW_H;
+    fn draw_row(&mut self, image: &mut Pixmap, index: usize, y: f32, scale: f32) {
         if index == self.selected {
+            // Gris claro con contorno de énfasis: el texto blanco se lee igual que
+            // en las demás filas y el contorno marca lo que abre Enter.
+            let (x, w) = (LIST_PAD * scale, (WIDTH - LIST_PAD * 2.0) * scale);
             fill_rounded(
                 image,
-                crate::accent::with_alpha(crate::accent::current().light, 90),
-                LIST_PAD * scale,
+                [255, 255, 255, 26],
+                x,
                 y * scale,
-                (WIDTH - LIST_PAD * 2.0) * scale,
+                w,
                 ROW_H * scale,
                 8.0 * scale,
+            );
+            stroke_rounded(
+                image,
+                crate::accent::current().light,
+                x + scale,
+                (y + 1.0) * scale,
+                w - 2.0 * scale,
+                (ROW_H - 2.0) * scale,
+                7.0 * scale,
+                scale * 2.0,
             );
         }
         let item = self.results[index].clone();
@@ -467,27 +656,34 @@ impl SpotlightState {
             ),
             None => self.draw_entry_icon(image, item.entry(), icon_x, cy - ICON / 2.0, scale),
         }
+        // El tipo ya lo dice el título del grupo: a la derecha, solo lo que hace
+        // Enter en la fila elegida.
         let detail = match &item {
-            Item::App(_) => "Aplicación",
-            Item::Extra(extra) if index == self.selected && extra.kind == Kind::Calc => {
-                "Enter copia el resultado"
-            }
-            Item::Extra(extra) => extra.kind.header(),
+            _ if index != self.selected => "",
+            Item::Extra(extra) if extra.kind == Kind::Calc => "Enter copia",
+            _ => "Enter abre",
         };
         let detail_size = DETAIL_FONT * scale;
         let detail_w = text_width(detail, detail_size);
         let right = (WIDTH - 22.0) * scale;
         let (ascent, descent) = line_metrics(detail_size);
         let baseline = (cy * scale - (ascent + descent) / 2.0 + ascent).round();
-        draw_text_on_baseline(image, detail, right - detail_w, baseline, detail_size, 0.55);
+        draw_text_on_baseline(image, detail, right - detail_w, baseline, detail_size, 0.72);
 
         let size = ROW_FONT * scale;
         let x = (icon_x + ICON + 14.0) * scale;
         let room = right - detail_w - 16.0 * scale - x;
+        // El resultado de una operación, como respuesta: más grande y en semibold.
+        let calc = matches!(&item, Item::Extra(e) if e.kind == Kind::Calc);
+        let size = if calc { size * 1.2 } else { size };
         let name = fit_text(&item.entry().name, size, room);
         let (ascent, descent) = line_metrics(size);
         let baseline = (cy * scale - (ascent + descent) / 2.0 + ascent).round();
-        draw_text_on_baseline(image, &name, x, baseline, size, 1.0);
+        if calc {
+            crate::clock::draw_text_semibold_on_baseline(image, &name, x, baseline, size, 1.0);
+        } else {
+            draw_text_on_baseline(image, &name, x, baseline, size, 1.0);
+        }
     }
 
     /// Icono de una app o un archivo; si aún no está, se pide al hilo de carga y
@@ -651,7 +847,13 @@ mod tests {
         assert_eq!(state.height(), FIELD_H);
         state.insert_text("saf");
         assert!(state.height() > FIELD_H);
-        assert_eq!(state.hit_test(100.0, FIELD_H + LIST_PAD + 1.0), Some(0));
+        // La primera fila va bajo el título de su grupo, que no es un resultado.
+        assert_eq!(state.hit_test(100.0, FIELD_H + LIST_PAD + 1.0), None);
+        let first = FIELD_H + LIST_PAD + SECTION_H;
+        assert_eq!(state.hit_test(100.0, first + 1.0), Some(0));
+        assert_eq!(state.completion().as_deref(), Some("ari"));
+        assert!(state.complete());
+        assert_eq!(state.query.text(), "Safari");
         assert_eq!(state.hit_test(100.0, 10.0), None);
     }
 }

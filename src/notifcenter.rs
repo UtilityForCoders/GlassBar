@@ -44,12 +44,23 @@ const BODY_SIZE: f32 = 12.0;
 const TIME_SIZE: f32 = 11.0;
 const LINE: f32 = 16.0;
 const BODY_LINES: usize = 2;
+/// El título va a dos líneas como mucho, en vez de cortarse en la primera.
+const TITLE_LINES: usize = 2;
+/// Sitio que el título deja a la derecha para la hora o el botón de cerrar.
+const TITLE_ROOM: f32 = 44.0;
+/// Fila de "Mostrar N más" bajo un grupo apilado (con el borde de las tarjetas
+/// de debajo asomando) o "Mostrar menos" bajo uno desplegado.
+const MORE_H: f32 = 34.0;
+const LESS_H: f32 = 26.0;
 /// Botón de cerrar de una tarjeta o un grupo.
 const CLOSE_R: f32 = 9.0;
 /// "Borrar todo" y No molestar, en la cabecera.
 const BUTTON_H: f32 = 28.0;
 const BUTTON_SIZE: f32 = 12.5;
 const DND_R: f32 = 14.0;
+/// Nombre del botón de no molestar: un icono suelto no decía qué hacía.
+const DND_LABEL: &str = "No molestar";
+const DND_SIZE: f32 = 12.0;
 const CLEAR_ALL: &str = "Borrar todo";
 const TITLE: &str = "Notificaciones";
 const EMPTY: &str = "No hay notificaciones nuevas";
@@ -73,6 +84,8 @@ pub enum Hit {
     DoNotDisturb,
     /// Cabecera del grupo de una app; `true` en su botón de cerrar.
     Group(String, bool),
+    /// "Mostrar N más" o "Mostrar menos" bajo el grupo de una app.
+    More(String),
     /// Tarjeta, por su `id`.
     Entry(u64, Part),
     /// El resto del panel.
@@ -90,13 +103,16 @@ pub struct Entry {
     last_live: Instant,
     /// Texto ya cortado al ancho.
     lines: Vec<String>,
+    /// Título ya cortado al ancho (vacío si el aviso no tiene).
+    title: Vec<String>,
     height: f32,
 }
 
 impl Entry {
     fn new(id: u64, key: Key, toast: Toast) -> Self {
         let lines = wrap(&toast.body, BODY_SIZE, TEXT_W, BODY_LINES);
-        let height = entry_height(&toast, lines.len());
+        let title = wrap(&toast.title, TITLE_SIZE, TEXT_W - TITLE_ROOM, TITLE_LINES);
+        let height = entry_height(&toast, title.len(), lines.len());
         Self {
             id,
             key,
@@ -104,16 +120,17 @@ impl Entry {
             at: SystemTime::now(),
             last_live: Instant::now(),
             lines,
+            title,
             height,
         }
     }
 }
 
-fn entry_height(toast: &Toast, body_lines: usize) -> f32 {
+fn entry_height(toast: &Toast, title_lines: usize, body_lines: usize) -> f32 {
     let title = if toast.title.is_empty() && body_lines > 0 {
         0.0
     } else {
-        LINE
+        LINE * title_lines.max(1) as f32
     };
     let text = CARD_PAD + title + LINE * body_lines as f32 + CARD_PAD;
     text.max(CARD_PAD * 2.0 + ICON)
@@ -122,8 +139,21 @@ fn entry_height(toast: &Toast, body_lines: usize) -> f32 {
 /// Fila de la lista, con su borde superior en la lista completa.
 #[derive(Clone, Debug, PartialEq)]
 enum Row {
-    Group { sender: String, top: f32 },
-    Card { index: usize, top: f32 },
+    Group {
+        sender: String,
+        top: f32,
+    },
+    Card {
+        index: usize,
+        top: f32,
+    },
+    /// Bajo un grupo de varios avisos: `hidden` apilados que se despliegan, o 0
+    /// si ya está desplegado (para volver a apilarlo).
+    More {
+        sender: String,
+        hidden: usize,
+        top: f32,
+    },
 }
 
 /// Lo que sale en el centro de notificaciones.
@@ -140,6 +170,9 @@ pub struct Center {
     scroll: f32,
     /// Alto del panel, ya ajustado al sitio que hay (ver `fit`).
     height: f32,
+    /// Apps cuyos avisos se ven todos; las demás muestran solo el último, con los
+    /// otros apilados debajo.
+    expanded: Vec<String>,
 }
 
 impl Center {
@@ -214,6 +247,16 @@ impl Center {
         self.remove_where(|e| e.toast.sender == sender)
     }
 
+    /// Despliega o vuelve a apilar los avisos de `sender`.
+    pub fn toggle_group(&mut self, sender: &str) {
+        if let Some(at) = self.expanded.iter().position(|s| s == sender) {
+            self.expanded.remove(at);
+        } else {
+            self.expanded.push(sender.to_string());
+        }
+        self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+    }
+
     pub fn clear(&mut self) -> Vec<Key> {
         self.hovered = None;
         self.remove_where(|_| true)
@@ -243,11 +286,23 @@ impl Center {
                 top,
             });
             top += GROUP_H;
-            for (index, entry) in self.entries.iter().enumerate() {
-                if entry.toast.sender == sender {
-                    rows.push(Row::Card { index, top });
-                    top += entry.height + CARD_GAP;
-                }
+            let mine: Vec<usize> = (0..self.entries.len())
+                .filter(|&i| self.entries[i].toast.sender == sender)
+                .collect();
+            let open = self.expanded.iter().any(|s| s == sender);
+            let shown = if open { mine.len() } else { 1 };
+            for &index in &mine[..shown] {
+                rows.push(Row::Card { index, top });
+                top += self.entries[index].height + CARD_GAP;
+            }
+            if mine.len() > 1 {
+                let hidden = mine.len() - shown;
+                rows.push(Row::More {
+                    sender: sender.to_string(),
+                    hidden,
+                    top,
+                });
+                top += if hidden > 0 { MORE_H } else { LESS_H };
             }
         }
         (rows, top)
@@ -294,11 +349,14 @@ impl Center {
         Some((WIDTH - PAD - width, width))
     }
 
-    fn dnd_center(&self) -> (f32, f32) {
+    /// Botón de no molestar: una cápsula con la luna y su nombre, a la izquierda de
+    /// "Borrar todo". Devuelve su borde izquierdo y su ancho.
+    fn dnd_button(&self) -> (f32, f32) {
         let right = self
             .clear_button()
             .map_or(WIDTH - PAD, |(left, _)| left - 6.0);
-        (right - DND_R, HEADER_H / 2.0)
+        let width = 10.0 + 13.0 + 6.0 + text_width(DND_LABEL, DND_SIZE) + 12.0;
+        (right - width, width)
     }
 
     /// Qué hay en `(x, y)`, en unidades lógicas del panel.
@@ -313,8 +371,8 @@ impl Center {
                     return Some(Hit::ClearAll);
                 }
             }
-            let (cx, cy) = self.dnd_center();
-            if (x - cx).powi(2) + (y - cy).powi(2) <= DND_R.powi(2) {
+            let (left, width) = self.dnd_button();
+            if (left..left + width).contains(&x) && (y - HEADER_H / 2.0).abs() <= DND_R {
                 return Some(Hit::DoNotDisturb);
             }
             return Some(Hit::Panel);
@@ -338,6 +396,16 @@ impl Center {
                     let close = (x - cx).powi(2) + (at - cy).powi(2) <= (CLOSE_R + 2.0).powi(2);
                     let part = if close { Part::Close } else { Part::Body };
                     return Some(Hit::Entry(entry.id, part));
+                }
+                Row::More {
+                    sender,
+                    hidden,
+                    top,
+                } => {
+                    let h = if hidden > 0 { MORE_H } else { LESS_H };
+                    if (top..top + h).contains(&at) {
+                        return Some(Hit::More(sender));
+                    }
                 }
                 _ => {}
             }
@@ -411,6 +479,16 @@ impl Center {
                             self.draw_entry(&mut list, entry, y, scale, icons);
                         }
                     }
+                    Row::More {
+                        sender,
+                        hidden,
+                        top,
+                    } => {
+                        let y = top - self.scroll;
+                        if y + MORE_H >= 0.0 && y <= view {
+                            self.draw_more(&mut list, &sender, hidden, y, scale);
+                        }
+                    }
                 }
             }
             // Barra de desplazamiento, si no cabe todo.
@@ -467,16 +545,17 @@ impl Center {
             }
             let size = s(BUTTON_SIZE);
             let (ascent, descent) = line_metrics(size);
-            draw_text_on_baseline(
+            // Con el énfasis: es un enlace de acción y no compite con el título.
+            crate::clock::draw_text_colored_on_baseline(
                 image,
                 CLEAR_ALL,
                 s(left + 8.0),
                 s(cy) + (ascent - descent) / 2.0,
                 size,
-                0.9,
+                crate::accent::current().light,
             );
         }
-        let (cx, cy) = self.dnd_center();
+        let (left, width) = self.dnd_button();
         let over = self.hovered == Some(Hit::DoNotDisturb);
         let fill = if dnd {
             let accent = crate::accent::current();
@@ -486,26 +565,32 @@ impl Center {
                 accent.dark
             }
         } else {
-            [255, 255, 255, if over { 30 } else { 0 }]
+            [255, 255, 255, if over { 30 } else { 12 }]
         };
-        if fill[3] > 0 {
-            fill_rounded(
+        let (top, height) = (cy - DND_R, DND_R * 2.0);
+        fill_rounded(image, fill, s(left), s(top), s(width), s(height), s(DND_R));
+        if !dnd {
+            stroke_rounded(
                 image,
-                fill,
-                s(cx - DND_R),
-                s(cy - DND_R),
-                s(DND_R * 2.0),
-                s(DND_R * 2.0),
+                [255, 255, 255, 34],
+                s(left),
+                s(top),
+                s(width),
+                s(height),
                 s(DND_R),
+                scale * 0.75,
             );
         }
-        draw_icon_aligned(
+        draw_icon_aligned(image, GLYPH_DND, s(left + 10.0 + 6.5), s(cy), s(12.0), 1.0);
+        let size = s(DND_SIZE);
+        let (ascent, descent) = line_metrics(size);
+        draw_text_on_baseline(
             image,
-            GLYPH_DND,
-            s(cx),
-            s(cy),
-            s(13.0),
-            if dnd || over { 1.0 } else { 0.75 },
+            DND_LABEL,
+            s(left + 10.0 + 13.0 + 6.0),
+            s(cy) + (ascent - descent) / 2.0,
+            size,
+            1.0,
         );
     }
 
@@ -527,9 +612,68 @@ impl Center {
             Some(Hit::Group(name, close)) if name == sender => Some(*close),
             _ => None,
         };
-        if let Some(over) = hovered {
-            draw_close(image, WIDTH - PAD - CLOSE_R, cy, over, scale);
+        // La ✕ del grupo siempre a la vista: borrar los avisos de una app no tiene
+        // que descubrirse pasando el cursor.
+        draw_close(
+            image,
+            WIDTH - PAD - CLOSE_R,
+            cy,
+            hovered.unwrap_or(false),
+            scale,
+        );
+    }
+
+    /// Bajo un grupo apilado, el borde de las tarjetas de debajo asomando y
+    /// "Mostrar N más"; bajo uno desplegado, "Mostrar menos".
+    fn draw_more(&self, image: &mut Pixmap, sender: &str, hidden: usize, y: f32, scale: f32) {
+        let s = |v: f32| v * scale;
+        let mut text_top = y;
+        if hidden > 0 {
+            // La tarjeta de encima acaba CARD_GAP más arriba: las de debajo asoman
+            // pegadas a ella, cada una más estrecha.
+            let edge = y - CARD_GAP;
+            for (step, alpha) in [(1.0, 16), (2.0, 9)] {
+                let inset = 8.0 * step;
+                fill_rounded(
+                    image,
+                    [255, 255, 255, alpha],
+                    s(PAD + inset),
+                    s(edge + 5.0 * (step - 1.0)),
+                    s(CARD_W - inset * 2.0),
+                    s(5.0),
+                    s(3.0),
+                );
+            }
+            text_top = edge + 10.0;
         }
+        let over = self.hovered == Some(Hit::More(sender.to_string()));
+        let label = match hidden {
+            0 => "Mostrar menos".to_string(),
+            1 => "Mostrar 1 más".to_string(),
+            n => format!("Mostrar {n} más"),
+        };
+        let size = s(GROUP_SIZE);
+        let (ascent, descent) = line_metrics(size);
+        let cy = text_top + (LESS_H - 4.0) / 2.0;
+        if over {
+            fill_rounded(
+                image,
+                [255, 255, 255, 18],
+                s(PAD),
+                s(cy - 11.0),
+                text_width(&label, size) + s(16.0),
+                s(22.0),
+                s(6.0),
+            );
+        }
+        draw_text_on_baseline(
+            image,
+            &label,
+            s(PAD + 8.0),
+            s(cy) + (ascent - descent) / 2.0,
+            size,
+            if over { 1.0 } else { 0.8 },
+        );
     }
 
     fn draw_entry(&self, image: &mut Pixmap, entry: &Entry, y: f32, scale: f32, icons: &Stack) {
@@ -568,12 +712,24 @@ impl Center {
                 lines.next().cloned(),
             )
         } else {
-            (
-                entry.lines.iter().collect(),
-                Some(entry.toast.title.clone()),
-            )
+            (entry.lines.iter().collect(), entry.title.first().cloned())
         };
         let first = y + CARD_PAD;
+        // La segunda línea del título, si la hay, va bajo la primera, a todo el ancho.
+        let more_title = entry
+            .title
+            .iter()
+            .skip(1)
+            .filter(|_| !entry.toast.title.is_empty());
+        let mut body_top = first + LINE;
+        for line in more_title {
+            let size = s(TITLE_SIZE);
+            let (ascent, descent) = line_metrics(size);
+            let line = fit_semibold_text(line, size, s(TEXT_W - TITLE_ROOM));
+            let baseline = s(body_top + LINE / 2.0) + (ascent - descent) / 2.0;
+            draw_text_semibold_on_baseline(image, &line, s(tx), baseline, size, 1.0);
+            body_top += LINE;
+        }
         if let Some(title) = title {
             let size = s(TITLE_SIZE);
             let (ascent, descent) = line_metrics(size);
@@ -602,12 +758,12 @@ impl Center {
                 s(x + CARD_W - CARD_PAD) - time_w,
                 s(cy) + (ascent - descent) / 2.0,
                 size,
-                0.5,
+                0.7,
             );
         }
         let size = s(BODY_SIZE);
         let (ascent, descent) = line_metrics(size);
-        let mut top = first + LINE;
+        let mut top = body_top;
         for line in lines.drain(..) {
             draw_text_on_baseline(
                 image,
@@ -778,6 +934,13 @@ mod tests {
         for i in 0..20 {
             center.record(&[toast("Chat", &format!("Mensaje {i}"), "Texto")]);
         }
+        // Apilados, los 20 avisos de la misma app ocupan una tarjeta y su pila.
+        let stacked = center.fit(1000.0);
+        assert!(stacked < 200.0, "{stacked}");
+        let (rows, _) = center.rows();
+        assert!(matches!(rows.last(), Some(Row::More { hidden: 19, .. })));
+        // Desplegados ya no caben y se desplazan.
+        center.toggle_group("Chat");
         let height = center.fit(300.0);
         assert_eq!(height, 300.0);
         assert!(center.scroll_by(100.0));
@@ -801,8 +964,12 @@ mod tests {
             center.hit_test(cx, HEADER_H + cy),
             Some(Hit::Entry(id, Part::Close))
         );
-        let (dx, dy) = center.dnd_center();
-        assert_eq!(center.hit_test(dx, dy), Some(Hit::DoNotDisturb));
+        let (left, width) = center.dnd_button();
+        // Toda la cápsula, con su nombre, activa el modo; no solo el icono.
+        for x in [left + 2.0, left + width - 2.0] {
+            assert_eq!(center.hit_test(x, HEADER_H / 2.0), Some(Hit::DoNotDisturb));
+        }
+        assert!(left > text_width(TITLE, HEADER_SIZE) + PAD + 8.0);
         assert_eq!(
             center.hit_test(WIDTH - PAD - 4.0, HEADER_H / 2.0),
             Some(Hit::ClearAll)

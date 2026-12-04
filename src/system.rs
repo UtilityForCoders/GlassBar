@@ -35,6 +35,8 @@ pub struct Snapshot {
     pub airplane: Option<bool>,
     /// Ahorro de batería; `None` sin batería o con el cargador conectado.
     pub saver: Option<bool>,
+    /// Lo que suena ahora; `None` si no hay ninguna sesión multimedia.
+    pub media: Option<crate::media::Media>,
 }
 
 impl Snapshot {
@@ -86,6 +88,8 @@ enum Command {
     AppVolume(Vec<u32>, f32),
     /// Dispositivos Bluetooth recién leídos por su hilo (ver `bluetooth_reader`).
     Devices(Vec<Device>),
+    /// Botón de los controles de lo que suena.
+    Media(crate::media::Button),
 }
 
 /// Tiempo para que Windows confirme la conexión a una red nueva; si no lo hace, la
@@ -116,6 +120,9 @@ impl Backend {
     }
     pub fn refresh(&self) {
         let _ = self.sender.send(Command::Refresh);
+    }
+    pub fn media(&self, button: crate::media::Button) {
+        let _ = self.sender.send(Command::Media(button));
     }
     pub fn set_radio(&self, radio: Radio, on: bool) {
         let _ = self.sender.send(Command::SetRadio(radio, on));
@@ -237,6 +244,7 @@ fn run(
             rereads -= 1;
             reread_at = Instant::now() + SETTLE;
         }
+        let mut pressed_media = false;
         for command in &commands {
             match command {
                 Command::SetRadio(radio, on) => {
@@ -289,6 +297,10 @@ fn run(
                     (rereads, reread_at) = (2, Instant::now() + SETTLE);
                     reread = true;
                 }
+                Command::Media(button) => {
+                    crate::media::press(*button);
+                    pressed_media = true;
+                }
                 Command::Scan | Command::Connect(_) | Command::Disconnect => {
                     if let Some(wlan) = &wlan {
                         match command {
@@ -335,6 +347,17 @@ fn run(
                 continue;
             }
         }
+        // Tras un botón de la música solo cambia esa parte, cuando la app lo atiende.
+        if pressed_media && !opened && !reread {
+            std::thread::sleep(Duration::from_millis(250));
+            if let Ok(mut shared) = shared.lock() {
+                shared.media = crate::media::read();
+            }
+            unsafe {
+                let _ = PostMessageW(Some(HWND(target as *mut _)), message, WPARAM(0), LPARAM(0));
+            }
+            continue;
+        }
         if !opened && !reread {
             continue;
         }
@@ -380,6 +403,7 @@ fn run(
             night_light: crate::toggles::read(Toggle::NightLight),
             airplane: crate::toggles::read(Toggle::Airplane),
             saver: crate::toggles::read(Toggle::Saver),
+            media: crate::media::read(),
         };
         if let Ok(mut shared) = shared.lock() {
             *shared = snapshot;

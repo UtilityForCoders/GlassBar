@@ -34,6 +34,7 @@ mod keyboard;
 mod language;
 mod launcher;
 mod logo;
+mod media;
 mod monitors;
 mod notifcenter;
 mod notifications;
@@ -824,6 +825,12 @@ impl QuickWindow {
         self.model.view = view;
         self.model.hovered = None;
         self.model.list_scroll = 0.0;
+        self.fit();
+    }
+    /// Ajusta el alto de la ventana al del panel (cambia con la vista y con la
+    /// música): crece hacia arriba si se abrió sobre el dock, y hacia abajo bajo
+    /// la barra superior.
+    fn fit(&mut self) {
         let height = (self.model.height() * self.scale).ceil() as u32;
         if height == self.surface.height {
             return;
@@ -840,11 +847,12 @@ impl QuickWindow {
         self.visible = true;
         // Siempre abre en la vista principal, como el panel de Windows.
         let anchor_bottom = self.pos.y + self.surface.height as i32;
+        // Lo último conocido mientras el hilo de sistema vuelve a leerlo; antes de
+        // medir el panel, que crece con la música.
+        self.model.system = self.backend.snapshot();
         self.set_view(quick::View::Main);
         self.pos.y = anchor_bottom - self.surface.height as i32;
         self.model.join = None;
-        // Lo último conocido mientras el hilo de sistema vuelve a leerlo.
-        self.model.system = self.backend.snapshot();
         self.backend.refresh();
         self.transition.open(Instant::now());
         self.render();
@@ -964,6 +972,16 @@ fn press_quick(app: &mut App, hit: Option<quick::Hit>) {
         Some(quick::Hit::More) => {
             panel.hide();
             status::open_quick_settings();
+        }
+        Some(quick::Hit::Media(button)) => {
+            // Reproducir o pausar se ve al instante; el hilo de sistema lo confirma.
+            if button == media::Button::PlayPause {
+                if let Some(media) = &mut panel.model.system.media {
+                    media.playing = !media.playing;
+                }
+            }
+            panel.backend.media(button);
+            panel.render();
         }
         Some(quick::Hit::Language) => {
             // Desde el mismo sitio: el panel de idioma sustituye a este.
@@ -1128,6 +1146,8 @@ unsafe extern "system" fn quick_wndproc(
                 if let Some(panel) = &mut app.quick {
                     panel.model.system = panel.backend.snapshot();
                     panel.model.settle(Instant::now());
+                    // Empezó o terminó la música: cambia el alto del panel.
+                    panel.fit();
                     if panel.visible {
                         panel.render();
                     }
@@ -1845,6 +1865,9 @@ unsafe extern "system" fn launcher_wndproc(
             launcher::Action::Uninstall => {
                 apps::open_uninstall();
             }
+            launcher::Action::Settings => {
+                with_app(|app| app.open_settings());
+            }
             launcher::Action::Jump(entry, item) => {
                 jumplist::open(&item, &entry.command);
             }
@@ -2169,6 +2192,12 @@ unsafe extern "system" fn spotlight_wndproc(
                     }
                     0x28 => panel.model.move_selection(1),
                     0x26 => panel.model.move_selection(-1),
+                    // Tab completa el nombre del mejor resultado, como Spotlight.
+                    0x09 => {
+                        if !panel.model.complete() {
+                            return;
+                        }
+                    }
                     // Los atajos de cualquier cuadro de texto de Windows: Ctrl+A,
                     // Ctrl+C/Ctrl+Insert, Ctrl+X/Mayús+Supr, Ctrl+V/Mayús+Insert, y
                     // Ctrl+Z/Ctrl+Y (o Ctrl+Mayús+Z) para deshacer y rehacer.
@@ -3139,7 +3168,10 @@ impl App {
                 let _ = self.styles.save();
                 n.show_cards(&self.styles);
             }
-            Hit::Group(_, false) | Hit::Panel => return,
+            // Un clic en el nombre de la app o en "Mostrar N más" despliega sus
+            // avisos apilados (o los vuelve a apilar).
+            Hit::Group(sender, false) | Hit::More(sender) => n.center.toggle_group(&sender),
+            Hit::Panel => return,
         }
         self.sync_center();
     }
@@ -4260,6 +4292,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 app.update_style();
                 app.update_active_app();
                 app.refresh_top_bar();
+                if apps::mark_active(&mut app.bar.primary_apps, &mut app.bar.open_apps) {
+                    app.render();
+                }
             });
             LRESULT(0)
         }
@@ -4544,8 +4579,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             panel.render();
                         }
                     }
-                    let running = |app: &App| -> Vec<bool> {
-                        app.bar.primary_apps.iter().map(|a| a.is_running).collect()
+                    let running = |app: &App| -> Vec<(bool, bool)> {
+                        let pinned = app.bar.primary_apps.iter();
+                        pinned
+                            .chain(app.bar.open_apps.iter())
+                            .map(|a| (a.is_running, a.active))
+                            .collect()
                     };
                     let was_running = running(app);
                     let opened_or_closed = apps::update_running_apps(
@@ -5534,11 +5573,12 @@ impl CalendarWindow {
         } else {
             0.0
         };
-        // El calendario, junto a la barra; el centro, al otro lado.
+        // Las notificaciones, junto a la barra: se consultan más que el mes. El
+        // calendario, al otro lado.
         (self.calendar_top, self.center_top) = if edge.below {
-            (0.0, calendar::HEIGHT + CENTER_GAP)
-        } else {
             (extra, 0.0)
+        } else {
+            (0.0, calendar::HEIGHT + CENTER_GAP)
         };
         let width = (calendar::WIDTH * self.scale).ceil() as u32;
         let height = ((calendar::HEIGHT + extra) * self.scale).ceil() as u32;

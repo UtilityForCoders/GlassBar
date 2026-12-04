@@ -12,7 +12,7 @@ const TITLE_H: f32 = 32.0;
 const MAX_W: f32 = 240.0;
 const MAX_H: f32 = 150.0;
 const MIN_W: f32 = 180.0;
-const CLOSE: f32 = 26.0;
+const CLOSE: f32 = 28.0;
 /// Separación entre tarjetas.
 const GAP: f32 = 8.0;
 
@@ -138,16 +138,31 @@ pub fn draw(
             crate::glass::panel()
         };
         fill_rounded(image, fill, x, y, w, h, 8.0 * scale);
-        stroke_rounded(
-            image,
-            [255, 255, 255, 34],
-            x,
-            y,
-            w,
-            h,
-            8.0 * scale,
-            scale * 0.75,
-        );
+        // La tarjeta bajo el cursor lleva el contorno de énfasis: se ve cuál se
+        // abrirá con el clic aunque las miniaturas se parezcan.
+        if hovered == Some(index) {
+            stroke_rounded(
+                image,
+                crate::accent::current().light,
+                x + scale,
+                y + scale,
+                w - 2.0 * scale,
+                h - 2.0 * scale,
+                7.0 * scale,
+                scale * 2.0,
+            );
+        } else {
+            stroke_rounded(
+                image,
+                [255, 255, 255, 34],
+                x,
+                y,
+                w,
+                h,
+                8.0 * scale,
+                scale * 0.75,
+            );
+        }
         let title = titles.get(index).map_or("", String::as_str);
         let room = (card.close.0 - card.x - PAD * 2.0) * scale;
         draw_text_on_baseline(

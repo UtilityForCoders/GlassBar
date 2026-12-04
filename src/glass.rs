@@ -109,6 +109,22 @@ pub fn draw_attention_dot(pixmap: &mut Pixmap, cx: f32, cy: f32, scale: f32) {
     );
 }
 
+/// Indicador de la app en primer plano: más ancho que el de abierta y con el color
+/// de énfasis, como en la barra de Windows 11. Se distingue por la forma, no solo
+/// por el color.
+pub fn draw_active_dot(pixmap: &mut Pixmap, cx: f32, cy: f32, scale: f32) {
+    let color = crate::accent::current().light;
+    fill_rounded(
+        pixmap,
+        color,
+        cx - 8.0 * scale,
+        cy,
+        16.0 * scale,
+        2.0 * scale,
+        scale,
+    );
+}
+
 pub fn draw_running_dot(pixmap: &mut Pixmap, cx: f32, cy: f32, scale: f32) {
     fill_rounded(
         pixmap,

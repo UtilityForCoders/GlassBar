@@ -13,6 +13,14 @@ const CELL: f32 = 40.0;
 const PAD: f32 = 8.0;
 /// Lado del icono dentro de su celda (el de los iconos pequeños de Windows).
 const ICON: f32 = 16.0;
+/// Cabecera con el nombre del panel y cuántas apps hay: una cuadrícula de iconos
+/// sola no decía qué era.
+const HEADER_H: f32 = 30.0;
+const TITLE: &str = "En segundo plano";
+/// Ancho mínimo, para que la cabecera quepa aunque haya pocos iconos.
+const MIN_W: f32 = 180.0;
+/// Donde empieza la cuadrícula.
+const TOP: f32 = PAD + HEADER_H;
 const EMPTY_W: f32 = 220.0;
 const EMPTY_H: f32 = 48.0;
 const EMPTY_TEXT: &str = "No hay apps en segundo plano";
@@ -59,15 +67,15 @@ impl TrayPanel {
             return (EMPTY_W, EMPTY_H);
         }
         (
-            PAD * 2.0 + self.columns() as f32 * CELL,
-            PAD * 2.0 + self.rows() as f32 * CELL,
+            (PAD * 2.0 + self.columns() as f32 * CELL).max(MIN_W),
+            TOP + PAD + self.rows() as f32 * CELL,
         )
     }
     /// Esquina superior izquierda de la celda `index`.
     pub fn cell(&self, index: usize) -> (f32, f32) {
         (
             PAD + (index % COLUMNS) as f32 * CELL,
-            PAD + (index / COLUMNS) as f32 * CELL,
+            TOP + (index / COLUMNS) as f32 * CELL,
         )
     }
     /// Centro de la celda `index`.
@@ -89,10 +97,10 @@ impl TrayPanel {
         self.hovered = Some(next as usize);
     }
     pub fn hit_test(&self, x: f32, y: f32) -> Option<usize> {
-        if x < PAD || y < PAD {
+        if x < PAD || y < TOP {
             return None;
         }
-        let (column, row) = (((x - PAD) / CELL) as usize, ((y - PAD) / CELL) as usize);
+        let (column, row) = (((x - PAD) / CELL) as usize, ((y - TOP) / CELL) as usize);
         let index = row * COLUMNS + column;
         (column < self.columns() && index < self.icons.len()).then_some(index)
     }
@@ -104,7 +112,7 @@ impl TrayPanel {
         let column = ((x - PAD) / CELL)
             .floor()
             .clamp(0.0, self.columns() as f32 - 1.0) as usize;
-        let row = ((y - PAD) / CELL)
+        let row = ((y - TOP) / CELL)
             .floor()
             .clamp(0.0, self.rows() as f32 - 1.0) as usize;
         Some((row * COLUMNS + column).min(last))
@@ -195,6 +203,7 @@ impl TrayPanel {
             );
             return;
         }
+        self.draw_header(image, scale);
         let side = (ICON * scale).round().max(1.0);
         let dragging = self.drag.as_ref().filter(|d| d.active);
         for (index, icon) in self.icons.iter().enumerate() {
@@ -252,6 +261,36 @@ impl TrayPanel {
                 draw_icon(image, picture, x, y, side);
             }
         }
+    }
+}
+
+impl TrayPanel {
+    fn draw_header(&self, image: &mut Pixmap, scale: f32) {
+        let size = 12.5 * scale;
+        let (ascent, descent) = crate::clock::line_metrics(size);
+        let baseline = (PAD + HEADER_H / 2.0) * scale + (ascent - descent) / 2.0;
+        crate::clock::draw_text_semibold_on_baseline(
+            image,
+            TITLE,
+            (PAD + 6.0) * scale,
+            baseline,
+            size,
+            1.0,
+        );
+        let count = match self.icons.len() {
+            1 => "1 app".to_string(),
+            n => format!("{n} apps"),
+        };
+        let small = 12.0 * scale;
+        let width = self.size().0;
+        crate::clock::draw_text_on_baseline(
+            image,
+            &count,
+            (width - PAD - 6.0) * scale - text_width(&count, small),
+            baseline,
+            small,
+            0.75,
+        );
     }
 }
 
@@ -368,10 +407,12 @@ mod tests {
         let full = panel(15);
         assert_eq!(
             full.size(),
-            (PAD * 2.0 + 5.0 * CELL, PAD * 2.0 + 3.0 * CELL)
+            (PAD * 2.0 + 5.0 * CELL, TOP + PAD + 3.0 * CELL)
         );
-        // Pocos iconos: el panel solo es tan ancho como ellos.
-        assert_eq!(panel(2).size(), (PAD * 2.0 + 2.0 * CELL, PAD * 2.0 + CELL));
+        // Pocos iconos: el panel es tan ancho como ellos, sin bajar del mínimo de la
+        // cabecera.
+        assert_eq!(panel(5).size(), (PAD * 2.0 + 5.0 * CELL, TOP + PAD + CELL));
+        assert_eq!(panel(2).size(), (MIN_W, TOP + PAD + CELL));
         assert_eq!(panel(0).size(), (EMPTY_W, EMPTY_H));
 
         // Cada celda responde a su icono; los huecos de la última fila, no.
@@ -386,6 +427,8 @@ mod tests {
         let (x, y) = partial.cell(8);
         assert_eq!(partial.hit_test(x + CELL / 2.0, y + CELL / 2.0), None);
         assert_eq!(partial.hit_test(PAD / 2.0, PAD / 2.0), None);
+        // La cabecera no es un icono.
+        assert_eq!(partial.hit_test(PAD + 10.0, PAD + 10.0), None);
     }
 
     #[test]
