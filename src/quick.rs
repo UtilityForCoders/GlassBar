@@ -26,15 +26,17 @@ const TILE_Y: f32 = 16.0;
 const TILE_H: f32 = 60.0;
 const TILE_GAP: f32 = 12.0;
 const TILE_W: f32 = (WIDTH - PAD * 2.0 - TILE_GAP) / 2.0;
-/// Fila de luz nocturna, modo avión y ahorro de batería: botones con su nombre
-/// debajo, como en Windows 11.
+/// Fila de luz nocturna, modo avión y ahorro de batería: botones con el icono
+/// arriba y el nombre dentro, así todo el botón se pulsa y el nombre se lee igual
+/// sin cristal.
 const TOGGLE_Y: f32 = 88.0;
-const TOGGLE_H: f32 = 48.0;
+const TOGGLE_H: f32 = 72.0;
 const TOGGLE_W: f32 = (WIDTH - PAD * 2.0 - TILE_GAP * 2.0) / 3.0;
-/// Línea base del nombre bajo cada botón.
-const TOGGLE_LABEL_Y: f32 = TOGGLE_Y + TOGGLE_H + 18.0;
-/// Línea base de la nota bajo el nombre (por qué no está disponible).
-const TOGGLE_NOTE_Y: f32 = TOGGLE_LABEL_Y + 15.0;
+/// Centro del icono, línea base del nombre y de la nota (por qué no está
+/// disponible), dentro del botón.
+const TOGGLE_ICON_Y: f32 = TOGGLE_Y + 22.0;
+const TOGGLE_LABEL_Y: f32 = TOGGLE_Y + 50.0;
+const TOGGLE_NOTE_Y: f32 = TOGGLE_LABEL_Y + 14.0;
 /// Centro vertical de las filas de brillo y volumen.
 const BRIGHTNESS_Y: f32 = 196.0;
 const VOLUME_Y: f32 = 244.0;
@@ -709,7 +711,7 @@ impl QuickState {
         }
         for toggle in Toggle::ALL {
             // Con su nombre: pulsarlo también vale, como en Windows.
-            let height = TOGGLE_LABEL_Y + 6.0 - TOGGLE_Y;
+            let height = TOGGLE_H;
             if self.system.toggle(toggle).is_some()
                 && within(toggle_x(toggle), TOGGLE_Y, TOGGLE_W, height)
             {
@@ -926,8 +928,7 @@ impl QuickState {
     /// batería no se puede encender con el cargador conectado.
     fn toggle_note(&self, toggle: Toggle) -> Option<&'static str> {
         let plugged = self.battery.is_some_and(|b| b.plugged);
-        (toggle == Toggle::Saver && self.system.saver.is_none() && plugged)
-            .then_some("Con el cargador")
+        (toggle == Toggle::Saver && self.system.saver.is_none() && plugged).then_some("Cargando")
     }
 
     /// Botón cuadrado de luz nocturna, modo avión o ahorro de batería, con su nombre
@@ -965,39 +966,48 @@ impl QuickState {
                 scale * 0.75,
             );
         }
-        let faded = if state.is_none() { 0.45 } else { 1.0 };
+        // No disponible: más visible que antes (0.45 no llegaba a 4.5:1) y con el
+        // motivo dentro del botón, en lugar de un gris casi ilegible debajo.
+        let faded = if state.is_none() { 0.6 } else { 1.0 };
+        let note = self.toggle_note(toggle);
+        let icon_y = if note.is_some() {
+            TOGGLE_ICON_Y - 4.0
+        } else {
+            TOGGLE_ICON_Y
+        };
         draw_icon_aligned(
             image,
             toggle_glyph(toggle),
             (x + TOGGLE_W / 2.0) * scale,
-            (y + TOGGLE_H / 2.0) * scale,
+            icon_y * scale,
             16.0 * scale,
             faded,
         );
         let size = 12.0 * scale;
-        let label = fit_text(
-            toggle_label(toggle),
-            size,
-            (TOGGLE_W + TILE_GAP - 4.0) * scale,
-        );
+        let label = fit_text(toggle_label(toggle), size, (TOGGLE_W - 8.0) * scale);
+        let label_y = if note.is_some() {
+            TOGGLE_LABEL_Y - 6.0
+        } else {
+            TOGGLE_LABEL_Y
+        };
         draw_text_on_baseline(
             image,
             &label,
             (x + TOGGLE_W / 2.0) * scale - text_width(&label, size) / 2.0,
-            TOGGLE_LABEL_Y * scale,
+            label_y * scale,
             size,
-            0.85 * faded,
+            0.95 * faded,
         );
-        if let Some(note) = self.toggle_note(toggle) {
-            let size = 10.5 * scale;
-            let note = fit_text(note, size, (TOGGLE_W + TILE_GAP - 4.0) * scale);
+        if let Some(note) = note {
+            let size = 11.0 * scale;
+            let note = fit_text(note, size, (TOGGLE_W - 8.0) * scale);
             draw_text_on_baseline(
                 image,
                 &note,
                 (x + TOGGLE_W / 2.0) * scale - text_width(&note, size) / 2.0,
-                TOGGLE_NOTE_Y * scale,
+                (TOGGLE_NOTE_Y - 6.0) * scale,
                 size,
-                0.6,
+                0.75,
             );
         }
     }
@@ -2124,7 +2134,7 @@ mod tests {
             let cx = toggle_x(toggle) + TOGGLE_W / 2.0;
             let hit = Some(Hit::Toggle(toggle));
             assert_eq!(quick.hit_test(cx, TOGGLE_Y + TOGGLE_H / 2.0), hit);
-            assert_eq!(quick.hit_test(cx, TOGGLE_LABEL_Y - 4.0), hit);
+            assert_eq!(quick.hit_test(cx, TOGGLE_LABEL_Y), hit);
         }
         // Entre dos botones no hay ninguno.
         let gap = toggle_x(Toggle::Airplane) - TILE_GAP / 2.0;
@@ -2139,7 +2149,7 @@ mod tests {
             Some(Hit::Slider(Slider::Brightness))
         );
         // Ni la nota bajo el nombre.
-        const { assert!(TOGGLE_NOTE_Y + 4.0 < BRIGHTNESS_Y - ROW_H / 2.0) };
+        const { assert!(TOGGLE_Y + TOGGLE_H + 4.0 < BRIGHTNESS_Y - ROW_H / 2.0) };
     }
 
     #[test]
@@ -2164,7 +2174,7 @@ mod tests {
             charging: true,
             remaining: None,
         });
-        assert_eq!(quick.toggle_note(Toggle::Saver), Some("Con el cargador"));
+        assert_eq!(quick.toggle_note(Toggle::Saver), Some("Cargando"));
         assert_eq!(quick.toggle_note(Toggle::Airplane), None);
         quick.battery = Some(Battery {
             plugged: false,

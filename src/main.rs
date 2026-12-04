@@ -5541,11 +5541,12 @@ impl CalendarWindow {
         } else {
             0.0
         };
-        // El calendario, junto a la barra; el centro, al otro lado.
+        // Las notificaciones, junto a la barra: se consultan más que el mes. El
+        // calendario, al otro lado.
         (self.calendar_top, self.center_top) = if edge.below {
-            (0.0, calendar::HEIGHT + CENTER_GAP)
-        } else {
             (extra, 0.0)
+        } else {
+            (0.0, calendar::HEIGHT + CENTER_GAP)
         };
         let width = (calendar::WIDTH * self.scale).ceil() as u32;
         let height = ((calendar::HEIGHT + extra) * self.scale).ceil() as u32;

@@ -440,6 +440,27 @@ pub fn draw_text_semibold_on_baseline(
     blit_text(target, image, x, baseline - top as f32, opacity);
 }
 
+/// Como `draw_text_semibold_on_baseline`, pero del color `color` (opaco) en vez
+/// de blanco: los enlaces de acción ("Borrar todo") con el color de énfasis.
+pub fn draw_text_colored_on_baseline(
+    target: &mut Pixmap,
+    text: &str,
+    x: f32,
+    baseline: f32,
+    size: f32,
+    [r, g, b, _]: [u8; 4],
+) {
+    let (mut image, top) = rasterize_line(semibold_font(), text, size);
+    // El texto se rasteriza en blanco premultiplicado: cada canal es su alfa.
+    for pixel in image.data_mut().chunks_exact_mut(4) {
+        let alpha = pixel[3] as u16;
+        pixel[0] = (r as u16 * alpha / 255) as u8;
+        pixel[1] = (g as u16 * alpha / 255) as u8;
+        pixel[2] = (b as u16 * alpha / 255) as u8;
+    }
+    blit_text(target, image, x, baseline - top as f32, 1.0);
+}
+
 fn blit_text(target: &mut Pixmap, image: Pixmap, x: f32, y: f32, opacity: f32) {
     if image.width() <= 2 {
         return;

@@ -1347,7 +1347,9 @@ impl Stack {
             s(SENDER_SIZE),
             s(TEXT_W) - now_w - s(8.0),
         );
-        draw_text_on_baseline(image, &sender, s(tx), baseline, s(SENDER_SIZE), 0.62);
+        // Gris más claro que antes (0.62): la app y la hora dan contexto y deben
+        // leerse con 4.5:1 sobre el cristal.
+        draw_text_on_baseline(image, &sender, s(tx), baseline, s(SENDER_SIZE), 0.78);
         if hovered.is_some() {
             // Al pasar el cursor, "ahora" deja su sitio a silenciar la app.
             let (cx, cy) = (x + CARD_W - MUTE_DX, y + MUTE_DY);
@@ -1372,7 +1374,7 @@ impl Stack {
                 s(x + CARD_W - PAD) - now_w,
                 baseline,
                 s(SENDER_SIZE),
-                0.5,
+                0.7,
             );
         }
 
@@ -1401,9 +1403,17 @@ impl Stack {
         let actions_top = y + card.actions_top();
         for (i, (at, width)) in card.action_slots().into_iter().enumerate() {
             let over = hovered == Some(Part::Action(i));
+            // La primera acción es la principal: con el énfasis, como el botón por
+            // defecto de Windows; las demás, en gris.
+            let accent = crate::accent::current();
+            let fill = match (i == 0, over) {
+                (true, false) => accent.dark,
+                (true, true) => accent.base,
+                (false, over) => [255, 255, 255, if over { 44 } else { 22 }],
+            };
             fill_rounded(
                 image,
-                [255, 255, 255, if over { 44 } else { 22 }],
+                fill,
                 s(x + at),
                 s(actions_top),
                 s(width),

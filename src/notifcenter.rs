@@ -50,6 +50,9 @@ const CLOSE_R: f32 = 9.0;
 const BUTTON_H: f32 = 28.0;
 const BUTTON_SIZE: f32 = 12.5;
 const DND_R: f32 = 14.0;
+/// Nombre del botón de no molestar: un icono suelto no decía qué hacía.
+const DND_LABEL: &str = "No molestar";
+const DND_SIZE: f32 = 12.0;
 const CLEAR_ALL: &str = "Borrar todo";
 const TITLE: &str = "Notificaciones";
 const EMPTY: &str = "No hay notificaciones nuevas";
@@ -294,11 +297,14 @@ impl Center {
         Some((WIDTH - PAD - width, width))
     }
 
-    fn dnd_center(&self) -> (f32, f32) {
+    /// Botón de no molestar: una cápsula con la luna y su nombre, a la izquierda de
+    /// "Borrar todo". Devuelve su borde izquierdo y su ancho.
+    fn dnd_button(&self) -> (f32, f32) {
         let right = self
             .clear_button()
             .map_or(WIDTH - PAD, |(left, _)| left - 6.0);
-        (right - DND_R, HEADER_H / 2.0)
+        let width = 10.0 + 13.0 + 6.0 + text_width(DND_LABEL, DND_SIZE) + 12.0;
+        (right - width, width)
     }
 
     /// Qué hay en `(x, y)`, en unidades lógicas del panel.
@@ -313,8 +319,8 @@ impl Center {
                     return Some(Hit::ClearAll);
                 }
             }
-            let (cx, cy) = self.dnd_center();
-            if (x - cx).powi(2) + (y - cy).powi(2) <= DND_R.powi(2) {
+            let (left, width) = self.dnd_button();
+            if (left..left + width).contains(&x) && (y - HEADER_H / 2.0).abs() <= DND_R {
                 return Some(Hit::DoNotDisturb);
             }
             return Some(Hit::Panel);
@@ -467,16 +473,17 @@ impl Center {
             }
             let size = s(BUTTON_SIZE);
             let (ascent, descent) = line_metrics(size);
-            draw_text_on_baseline(
+            // Con el énfasis: es un enlace de acción y no compite con el título.
+            crate::clock::draw_text_colored_on_baseline(
                 image,
                 CLEAR_ALL,
                 s(left + 8.0),
                 s(cy) + (ascent - descent) / 2.0,
                 size,
-                0.9,
+                crate::accent::current().light,
             );
         }
-        let (cx, cy) = self.dnd_center();
+        let (left, width) = self.dnd_button();
         let over = self.hovered == Some(Hit::DoNotDisturb);
         let fill = if dnd {
             let accent = crate::accent::current();
@@ -486,26 +493,32 @@ impl Center {
                 accent.dark
             }
         } else {
-            [255, 255, 255, if over { 30 } else { 0 }]
+            [255, 255, 255, if over { 30 } else { 12 }]
         };
-        if fill[3] > 0 {
-            fill_rounded(
+        let (top, height) = (cy - DND_R, DND_R * 2.0);
+        fill_rounded(image, fill, s(left), s(top), s(width), s(height), s(DND_R));
+        if !dnd {
+            stroke_rounded(
                 image,
-                fill,
-                s(cx - DND_R),
-                s(cy - DND_R),
-                s(DND_R * 2.0),
-                s(DND_R * 2.0),
+                [255, 255, 255, 34],
+                s(left),
+                s(top),
+                s(width),
+                s(height),
                 s(DND_R),
+                scale * 0.75,
             );
         }
-        draw_icon_aligned(
+        draw_icon_aligned(image, GLYPH_DND, s(left + 10.0 + 6.5), s(cy), s(12.0), 1.0);
+        let size = s(DND_SIZE);
+        let (ascent, descent) = line_metrics(size);
+        draw_text_on_baseline(
             image,
-            GLYPH_DND,
-            s(cx),
-            s(cy),
-            s(13.0),
-            if dnd || over { 1.0 } else { 0.75 },
+            DND_LABEL,
+            s(left + 10.0 + 13.0 + 6.0),
+            s(cy) + (ascent - descent) / 2.0,
+            size,
+            1.0,
         );
     }
 
@@ -527,9 +540,15 @@ impl Center {
             Some(Hit::Group(name, close)) if name == sender => Some(*close),
             _ => None,
         };
-        if let Some(over) = hovered {
-            draw_close(image, WIDTH - PAD - CLOSE_R, cy, over, scale);
-        }
+        // La ✕ del grupo siempre a la vista: borrar los avisos de una app no tiene
+        // que descubrirse pasando el cursor.
+        draw_close(
+            image,
+            WIDTH - PAD - CLOSE_R,
+            cy,
+            hovered.unwrap_or(false),
+            scale,
+        );
     }
 
     fn draw_entry(&self, image: &mut Pixmap, entry: &Entry, y: f32, scale: f32, icons: &Stack) {
@@ -602,7 +621,7 @@ impl Center {
                 s(x + CARD_W - CARD_PAD) - time_w,
                 s(cy) + (ascent - descent) / 2.0,
                 size,
-                0.5,
+                0.7,
             );
         }
         let size = s(BODY_SIZE);
@@ -801,8 +820,12 @@ mod tests {
             center.hit_test(cx, HEADER_H + cy),
             Some(Hit::Entry(id, Part::Close))
         );
-        let (dx, dy) = center.dnd_center();
-        assert_eq!(center.hit_test(dx, dy), Some(Hit::DoNotDisturb));
+        let (left, width) = center.dnd_button();
+        // Toda la cápsula, con su nombre, activa el modo; no solo el icono.
+        for x in [left + 2.0, left + width - 2.0] {
+            assert_eq!(center.hit_test(x, HEADER_H / 2.0), Some(Hit::DoNotDisturb));
+        }
+        assert!(left > text_width(TITLE, HEADER_SIZE) + PAD + 8.0);
         assert_eq!(
             center.hit_test(WIDTH - PAD - 4.0, HEADER_H / 2.0),
             Some(Hit::ClearAll)
