@@ -961,7 +961,8 @@ const GLYPH_PHONE: char = '\u{E8EA}';
 
 /// Alto más grande que puede necesitar la pila: el de la ventana.
 pub fn max_height() -> f32 {
-    let card = PAD + 36.0 + LINE * BODY_LINES as f32 + 8.0 + ACTION_H + PAD;
+    // Remitente (18), título a dos líneas (2 × 18), texto y botones.
+    let card = PAD + 54.0 + LINE * BODY_LINES as f32 + 8.0 + ACTION_H + PAD;
     MARGIN * 2.0 + card * MAX_CARDS as f32 + GAP * (MAX_CARDS - 1) as f32
 }
 
@@ -980,6 +981,8 @@ struct Card {
     toast: Toast,
     /// Líneas del texto ya cortadas al ancho.
     lines: Vec<String>,
+    /// El título, en dos líneas como mucho (antes se cortaba con "…").
+    title: Vec<String>,
     height: f32,
     /// 0 fuera (a la derecha), 1 en su sitio.
     enter: Spring,
@@ -992,11 +995,14 @@ struct Card {
 impl Card {
     fn new(key: Key, toast: Toast, top: f32) -> Self {
         let lines = wrap(&toast.body, BODY_SIZE, TEXT_W, BODY_LINES);
-        let height = card_height(&toast, lines.len());
+        // Un poco más estrecho que el texto: el título va en semibold.
+        let title = wrap(&toast.title, TITLE_SIZE, TEXT_W - 8.0, 2);
+        let height = card_height(&toast, title.len(), lines.len());
         Self {
             key,
             toast,
             lines,
+            title,
             height,
             enter: Spring::new(0.0, 260.0, 27.0),
             top: Spring::new(top, 300.0, 34.0),
@@ -1036,8 +1042,12 @@ impl Card {
     }
 }
 
-fn card_height(toast: &Toast, body_lines: usize) -> f32 {
-    let title = if toast.title.is_empty() { 0.0 } else { 18.0 };
+fn card_height(toast: &Toast, title_lines: usize, body_lines: usize) -> f32 {
+    let title = if toast.title.is_empty() {
+        0.0
+    } else {
+        18.0 * title_lines.max(1) as f32
+    };
     let text = PAD + 18.0 + title + LINE * body_lines as f32;
     let mut height = text.max(PAD + ICON) + PAD - 2.0;
     if !toast.actions.is_empty() {
@@ -1382,16 +1392,18 @@ impl Stack {
         let mut line_top = y + PAD + 18.0;
         if !card.toast.title.is_empty() {
             let (ascent, _) = line_metrics(s(TITLE_SIZE));
-            let title = fit_semibold_text(&card.toast.title, s(TITLE_SIZE), s(TEXT_W));
-            draw_text_semibold_on_baseline(
-                image,
-                &title,
-                s(tx),
-                s(line_top) + ascent,
-                s(TITLE_SIZE),
-                1.0,
-            );
-            line_top += 18.0;
+            for line in &card.title {
+                let title = fit_semibold_text(line, s(TITLE_SIZE), s(TEXT_W));
+                draw_text_semibold_on_baseline(
+                    image,
+                    &title,
+                    s(tx),
+                    s(line_top) + ascent,
+                    s(TITLE_SIZE),
+                    1.0,
+                );
+                line_top += 18.0;
+            }
         }
         let (ascent, _) = line_metrics(s(BODY_SIZE));
         for line in &card.lines {
@@ -1716,7 +1728,9 @@ mod tests {
         let plain = toast("Chat", "Ana", "Hola");
         let mut with_actions = plain.clone();
         with_actions.actions = vec!["Responder".into()];
-        assert!(card_height(&with_actions, 1) > card_height(&plain, 1));
-        assert!(card_height(&plain, 3) <= max_height());
+        assert!(card_height(&with_actions, 1, 1) > card_height(&plain, 1, 1));
+        assert!(card_height(&plain, 2, 1) > card_height(&plain, 1, 1));
+        let tallest = card_height(&with_actions, 2, BODY_LINES);
+        assert!(tallest * MAX_CARDS as f32 <= max_height());
     }
 }
