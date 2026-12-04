@@ -55,6 +55,11 @@ const LINE_H: f32 = 40.0;
 const LINE_ICON: f32 = 24.0;
 /// Texto de los enlaces de las cabeceras ("Mostrar todo", "Visualización").
 const LINK_FONT: f32 = 12.5;
+/// Pastillas de los filtros de la búsqueda, encima de los resultados.
+const CHIP_H: f32 = 28.0;
+const CHIP_FONT: f32 = 12.0;
+const CHIP_PAD: f32 = 14.0;
+const CHIP_GAP: f32 = 4.0;
 /// El catálogo completo (lento de leer) se reutiliza entre aperturas durante este tiempo.
 const CATALOG_TTL: Duration = Duration::from_secs(120);
 /// Fondo casi opaco, como el Inicio de Windows en modo oscuro.
@@ -132,6 +137,52 @@ pub enum Hit {
     DetailJump(usize),
     /// Resultado `n` que no es un programa (ver `crate::extras`).
     Extra(usize),
+    /// Filtro de los resultados de la búsqueda.
+    Filter(Filter),
+}
+
+/// Tipos de resultado que se pueden ver solos al buscar, como en el Inicio de
+/// Windows 11.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    All,
+    Apps,
+    Settings,
+    Files,
+    Web,
+}
+impl Filter {
+    const ALL: [Filter; 5] = [
+        Filter::All,
+        Filter::Apps,
+        Filter::Settings,
+        Filter::Files,
+        Filter::Web,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            Filter::All => "Todo",
+            Filter::Apps => "Apps",
+            Filter::Settings => "Ajustes",
+            Filter::Files => "Archivos",
+            Filter::Web => "Web",
+        }
+    }
+    /// Si muestra las apps instaladas.
+    fn apps(self) -> bool {
+        matches!(self, Filter::All | Filter::Apps)
+    }
+    /// Si muestra los resultados de ese tipo que no son programas.
+    fn extras(self, kind: crate::extras::Kind) -> bool {
+        use crate::extras::Kind;
+        match self {
+            Filter::All => true,
+            Filter::Apps => false,
+            Filter::Settings => kind == Kind::Setting,
+            Filter::Files => kind == Kind::File,
+            Filter::Web => kind == Kind::Web,
+        }
+    }
 }
 pub enum Action {
     Launch(AppEntry),
@@ -307,6 +358,8 @@ enum Shape {
     Folder,
     /// Enlace de texto de una cabecera.
     Link,
+    /// Filtro de la búsqueda, en forma de pastilla.
+    Chip,
 }
 
 /// Elemento pulsable; coordenadas de contenido (x desde `PAD`, y sin desplazamiento).
@@ -378,6 +431,8 @@ pub struct LauncherState {
     files: Vec<AppEntry>,
     /// Resultados de la búsqueda actual que no son programas.
     extras: Vec<crate::extras::Extra>,
+    /// Tipo de resultado que se ve al buscar; vuelve a "Todo" al borrar la búsqueda.
+    filter: Filter,
 }
 impl LauncherState {
     pub fn new(pinned: &[AppEntry]) -> Self {
@@ -410,6 +465,7 @@ impl LauncherState {
             admin: HashMap::new(),
             files: Vec::new(),
             extras: Vec::new(),
+            filter: Filter::All,
         };
         state.refresh(pinned);
         state
@@ -570,9 +626,38 @@ impl LauncherState {
             count.div_ceil(COLS) as f32 * TILE_H
         };
         if self.searching() {
+            // Los filtros por tipo, en una fila de pastillas encima de los resultados.
+            // El margen interior se estrecha si no caben en la columna de resultados.
+            let labels: f32 = Filter::ALL
+                .iter()
+                .map(|f| text_width(f.label(), CHIP_FONT))
+                .sum();
+            let gaps = CHIP_GAP * (Filter::ALL.len() - 1) as f32;
+            let room = (LIST_W - 4.0 - gaps - labels) / (2 * Filter::ALL.len()) as f32;
+            let pad = CHIP_PAD.min(room).max(6.0);
+            let mut x = 0.0;
+            for filter in Filter::ALL {
+                let w = text_width(filter.label(), CHIP_FONT) + 2.0 * pad;
+                slots.push(Slot {
+                    hit: Hit::Filter(filter),
+                    x,
+                    y,
+                    w,
+                    h: CHIP_H,
+                    shape: Shape::Chip,
+                });
+                x += w + CHIP_GAP;
+            }
+            y += CHIP_H + 10.0;
+            let start = y;
             // Como en Windows: la mejor coincidencia aparte y debajo las demás apps;
             // el detalle del elegido ocupa la columna derecha.
-            let hits = self.filtered();
+            let filter = self.filter;
+            let hits = if filter.apps() {
+                self.filtered()
+            } else {
+                Vec::new()
+            };
             // Los que no son programas, por secciones: el resultado de una operación
             // delante de todo y el resto detrás de las apps.
             let section = |kind: crate::extras::Kind,
@@ -581,11 +666,11 @@ impl LauncherState {
                            y: &mut f32| {
                 let mut first = true;
                 for (index, extra) in self.extras.iter().enumerate() {
-                    if extra.kind != kind {
+                    if extra.kind != kind || !filter.extras(kind) {
                         continue;
                     }
                     if first {
-                        if *y > 0.0 {
+                        if *y > start {
                             *y += SECTION_GAP;
                         }
                         headers.push((kind.header().to_string(), *y));
@@ -605,15 +690,21 @@ impl LauncherState {
             };
             use crate::extras::Kind;
             section(Kind::Calc, &mut headers, &mut slots, &mut y);
-            if hits.is_empty() && self.extras.iter().all(|e| e.kind == Kind::Web) {
+            let others = self
+                .extras
+                .iter()
+                .any(|e| e.kind != Kind::Web && filter.extras(e.kind));
+            if hits.is_empty() && !others && filter != Filter::Web {
                 headers.push(("Sin resultados".to_string(), y));
                 y += HEADER_H;
-            } else if !hits.is_empty() && y > 0.0 {
+            } else if !hits.is_empty() && y > start {
                 y += SECTION_GAP;
             }
+            // Con el filtro de apps, todas van bajo una sola cabecera.
+            let single = filter == Filter::Apps;
             for (n, index) in hits.into_iter().enumerate() {
-                if n < 2 {
-                    let title = if n == 0 {
+                if n == 0 || (n == 1 && !single) {
+                    let title = if n == 0 && !single {
                         "Mejor coincidencia"
                     } else {
                         "Aplicaciones"
@@ -815,6 +906,9 @@ impl LauncherState {
     }
     fn reset_results(&mut self) {
         self.extras = crate::extras::search(self.query.text(), &self.files);
+        if !self.searching() {
+            self.filter = Filter::All;
+        }
         self.scroll = 0.0;
         self.hovered = None;
         self.selection = None;
@@ -873,7 +967,11 @@ impl LauncherState {
             return;
         }
         let slots = self.layout().slots;
-        let Some(first) = slots.first() else {
+        let Some(first) = slots
+            .iter()
+            .find(|s| s.shape != Shape::Chip)
+            .or(slots.first())
+        else {
             return;
         };
         // Al buscar, el primer resultado ya se ve marcado: las flechas parten de él,
@@ -881,7 +979,11 @@ impl LauncherState {
         let current = self
             .selection
             .and_then(|hit| slots.iter().position(|s| s.hit == hit))
-            .or_else(|| self.searching().then_some(0));
+            .or_else(|| {
+                self.searching()
+                    .then(|| slots.iter().position(|s| s.shape != Shape::Chip))
+                    .flatten()
+            });
         let next = match current {
             None => first.hit,
             Some(i) if dy == 0 => {
@@ -1002,6 +1104,11 @@ impl LauncherState {
             Hit::ClearSearch => {
                 self.query.clear();
                 self.reset_results();
+            }
+            Hit::Filter(filter) => {
+                self.filter = filter;
+                self.scroll = 0.0;
+                self.hovered = None;
             }
             Hit::Settings => return Some(Action::Settings),
             Hit::Power => {
@@ -1178,8 +1285,8 @@ impl LauncherState {
         }
         let slots = self.layout().slots;
         self.selection
-            .filter(|hit| slots.iter().any(|s| s.hit == *hit))
-            .or_else(|| slots.first().map(|s| s.hit))
+            .filter(|hit| !matches!(hit, Hit::Filter(_)) && slots.iter().any(|s| s.hit == *hit))
+            .or_else(|| first_result(&slots))
     }
     fn detail_entry(&self) -> Option<&AppEntry> {
         self.entry(self.detail_hit()?)
@@ -1242,11 +1349,7 @@ impl LauncherState {
         let slots = self.layout().slots;
         self.selection
             .filter(|hit| slots.iter().any(|s| s.hit == *hit))
-            .or_else(|| {
-                self.searching()
-                    .then(|| slots.first().map(|s| s.hit))
-                    .flatten()
-            })
+            .or_else(|| self.searching().then(|| first_result(&slots)).flatten())
     }
     /// El clic cae sobre el campo de búsqueda (fuera del botón de limpiar).
     pub fn in_search(&self, x: f32, y: f32) -> bool {
@@ -1538,7 +1641,7 @@ impl LauncherState {
                 );
             }
         }
-        if layout.slots.is_empty() && self.searching() {
+        if first_result(&layout.slots).is_none() && self.searching() {
             self.text(
                 &mut view,
                 "Prueba con otro nombre.",
@@ -1559,6 +1662,10 @@ impl LauncherState {
             match slot.shape {
                 Shape::Link => {
                     self.draw_link(&mut view, slot, x, y, lit, scale);
+                    continue;
+                }
+                Shape::Chip => {
+                    self.draw_chip(&mut view, slot, x, y, lit, scale);
                     continue;
                 }
                 Shape::Folder => {
@@ -1698,6 +1805,63 @@ impl LauncherState {
             None,
         );
         self.view_layer = Some(view);
+    }
+
+    /// Pastilla de un filtro: la elegida, rellena del color de énfasis; las demás,
+    /// con un borde fino.
+    fn draw_chip(&self, image: &mut Pixmap, slot: &Slot, x: f32, y: f32, lit: bool, scale: f32) {
+        let Hit::Filter(filter) = slot.hit else {
+            return;
+        };
+        let s = |v: f32| v * scale;
+        let radius = s(slot.h / 2.0);
+        let active = self.filter == filter;
+        if active {
+            let fill = crate::accent::current().dark;
+            fill_rounded(image, fill, s(x), s(y), s(slot.w), s(slot.h), radius);
+        } else {
+            let alpha = if lit { 24 } else { 10 };
+            fill_rounded(
+                image,
+                [255, 255, 255, alpha],
+                s(x),
+                s(y),
+                s(slot.w),
+                s(slot.h),
+                radius,
+            );
+            stroke_rounded(
+                image,
+                [255, 255, 255, 34],
+                s(x),
+                s(y),
+                s(slot.w),
+                s(slot.h),
+                radius,
+                scale,
+            );
+        }
+        if self.selection == Some(slot.hit) {
+            let light = crate::accent::current().light;
+            stroke_rounded(
+                image,
+                light,
+                s(x),
+                s(y),
+                s(slot.w),
+                s(slot.h),
+                radius,
+                2.0 * scale,
+            );
+        }
+        let label = filter.label();
+        let tx = x + (slot.w - text_width(label, CHIP_FONT)) / 2.0;
+        let ty = y + slot.h / 2.0 - 6.5;
+        if active {
+            draw_text_semibold(image, label, s(tx), s(ty), s(CHIP_FONT), 1.0);
+        } else {
+            self.text(image, label, tx, ty, CHIP_FONT, scale, 0.85);
+        }
     }
 
     /// Enlace de una cabecera: "Mostrar todo ›" y "Visualización: … ⌄" a la derecha;
@@ -2731,6 +2895,11 @@ fn user_display_name() -> String {
         .unwrap_or_else(|| "Usuario".into())
 }
 
+/// Primer resultado de la búsqueda, sin contar los filtros.
+fn first_result(slots: &[Slot]) -> Option<Hit> {
+    slots.iter().find(|s| s.shape != Shape::Chip).map(|s| s.hit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2772,6 +2941,7 @@ mod tests {
             admin: HashMap::new(),
             files: Vec::new(),
             extras: Vec::new(),
+            filter: Filter::All,
         };
         state.regroup(&HashMap::new());
         state
@@ -2821,14 +2991,34 @@ mod tests {
         );
         let (x, y) = point_of(&menu, Hit::Recent(0));
         assert_eq!(menu.hit_test(x, y), Some(Hit::Recent(0)));
-        // Al buscar solo quedan los resultados: las apps y, al final, la web.
+        // Al buscar solo quedan los filtros y los resultados: las apps y, al final, la web.
         menu.insert_text("editor 24");
         assert!(menu
             .layout()
             .slots
             .iter()
-            .all(|s| matches!(s.hit, Hit::App(_) | Hit::Extra(_))));
-        assert_eq!(menu.layout().slots.len(), 2);
+            .all(|s| matches!(s.hit, Hit::Filter(_) | Hit::App(_) | Hit::Extra(_))));
+        assert_eq!(menu.layout().slots.len(), Filter::ALL.len() + 2);
+        // Con un filtro solo queda ese tipo; al borrar la búsqueda vuelve a "Todo".
+        menu.activate(Hit::Filter(Filter::Web));
+        let results: Vec<Hit> = menu
+            .layout()
+            .slots
+            .iter()
+            .filter(|s| s.shape != Shape::Chip)
+            .map(|s| s.hit)
+            .collect();
+        assert_eq!(results.len(), 1);
+        assert!(matches!(results[0], Hit::Extra(_)));
+        assert_eq!(menu.detail_hit(), Some(results[0]));
+        menu.activate(Hit::Filter(Filter::Apps));
+        assert!(menu
+            .layout()
+            .slots
+            .iter()
+            .all(|s| matches!(s.hit, Hit::Filter(_) | Hit::App(_))));
+        menu.activate(Hit::ClearSearch);
+        assert_eq!(menu.filter, Filter::All);
     }
 
     #[test]
