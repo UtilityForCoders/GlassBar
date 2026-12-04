@@ -1611,11 +1611,17 @@ impl LauncherState {
             }
         }
         if first_result(&layout.slots).is_none() && self.searching() {
+            // Debajo de "Sin resultados", que va tras los filtros.
+            let below = layout
+                .headers
+                .iter()
+                .find(|(title, _)| title == "Sin resultados")
+                .map_or(0.0, |(_, y)| *y);
             self.text(
                 &mut view,
                 "Prueba con otro nombre.",
                 PAD + 8.0,
-                HEADER_H + 4.0,
+                top(below) + HEADER_H + 4.0,
                 13.0,
                 scale,
                 0.55,
