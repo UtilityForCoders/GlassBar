@@ -4,18 +4,16 @@
 //! fecha y hora de Windows. Los nombres de meses y días salen del formato regional
 //! del usuario.
 use crate::apps::{fill_rounded, stroke_rounded};
-use crate::clock::{
-    draw_icon_aligned, draw_text_on_baseline, draw_text_semibold, fit_text, line_metrics,
-    text_width,
-};
+use crate::clock::{draw_icon_aligned, draw_text_on_baseline, fit_text, line_metrics, text_width};
 use tiny_skia::Pixmap;
 
 pub const WIDTH: f32 = 340.0;
 const PAD: f32 = 12.0;
-/// Fecha de hoy, en grande.
-const TITLE_H: f32 = 48.0;
-/// Mes mostrado y flechas.
-const MONTH_H: f32 = 48.0;
+/// Cabecera de dos líneas: la fecha de hoy y, debajo, el mes mostrado, con las
+/// flechas a la derecha. Antes eran dos filas que repetían el mes y el año.
+const TITLE_H: f32 = 36.0;
+const MONTH_H: f32 = 26.0;
+const HEADER_H: f32 = TITLE_H + MONTH_H;
 /// Iniciales de los días de la semana.
 const WEEKDAYS_H: f32 = 32.0;
 const CELL_H: f32 = 40.0;
@@ -24,7 +22,7 @@ const FOOTER_H: f32 = 48.0;
 const ARROW_W: f32 = 36.0;
 const CELL_W: f32 = (WIDTH - PAD * 2.0) / 7.0;
 
-pub const HEIGHT: f32 = TITLE_H + MONTH_H + WEEKDAYS_H + CELL_H * WEEKS as f32 + 8.0 + FOOTER_H;
+pub const HEIGHT: f32 = HEADER_H + WEEKDAYS_H + CELL_H * WEEKS as f32 + 8.0 + FOOTER_H;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
@@ -191,7 +189,7 @@ impl CalendarState {
     }
 
     fn grid_top() -> f32 {
-        TITLE_H + MONTH_H + WEEKDAYS_H
+        HEADER_H + WEEKDAYS_H
     }
     fn footer_y() -> f32 {
         Self::grid_top() + CELL_H * WEEKS as f32 + 8.0
@@ -200,24 +198,23 @@ impl CalendarState {
     fn arrow_center(next: bool) -> (f32, f32) {
         let right = WIDTH - PAD - ARROW_W / 2.0;
         let x = if next { right } else { right - ARROW_W - 4.0 };
-        (x, TITLE_H + MONTH_H / 2.0)
+        (x, HEADER_H / 2.0)
     }
 
     pub fn hit_test(&self, x: f32, y: f32) -> Option<Hit> {
         if !(0.0..WIDTH).contains(&x) || !(0.0..HEIGHT).contains(&y) {
             return None;
         }
-        if y < TITLE_H {
-            return Some(Hit::Today);
-        }
-        if y < TITLE_H + MONTH_H {
+        if y < HEADER_H {
             for next in [false, true] {
                 let (cx, cy) = Self::arrow_center(next);
                 if (x - cx).abs() <= ARROW_W / 2.0 && (y - cy).abs() <= 16.0 {
                     return Some(if next { Hit::Next } else { Hit::Previous });
                 }
             }
-            return None;
+            // El resto de la cabecera (la fecha) vuelve al mes actual.
+            let (left, _) = Self::arrow_center(false);
+            return (x < left - ARROW_W / 2.0).then_some(Hit::Today);
         }
         let top = Self::grid_top();
         if y >= top && y < top + CELL_H * WEEKS as f32 && (PAD..WIDTH - PAD).contains(&x) {
@@ -240,18 +237,18 @@ impl CalendarState {
             h,
             12.0 * scale,
         );
-        // Líneas bajo la fecha de hoy y sobre el pie, como en el panel rápido.
-        for y in [TITLE_H, Self::footer_y()] {
-            fill_rounded(
-                image,
-                [255, 255, 255, 20],
-                scale,
-                (y * scale).round(),
-                w,
-                scale.max(1.0),
-                0.0,
-            );
-        }
+        // Línea sobre el pie, como en el panel rápido.
+        let y = Self::footer_y();
+        fill_rounded(
+            image,
+            [255, 255, 255, 20],
+            scale,
+            (y * scale).round(),
+            w,
+            scale.max(1.0),
+            0.0,
+        );
+
         stroke_rounded(
             image,
             [255, 255, 255, 34],
@@ -273,31 +270,33 @@ impl CalendarState {
                 image,
                 [255, 255, 255, 14],
                 (PAD - 4.0) * scale,
-                6.0 * scale,
-                (WIDTH - PAD * 2.0 + 8.0) * scale,
-                (TITLE_H - 12.0) * scale,
+                8.0 * scale,
+                (Self::arrow_center(false).0 - ARROW_W / 2.0 - PAD) * scale,
+                (HEADER_H - 12.0) * scale,
                 6.0 * scale,
             );
         }
-        let today = fit_text(&self.names.today, size, (WIDTH - PAD * 2.0 - 8.0) * scale);
-        draw_text_on_baseline(
+        let room = (Self::arrow_center(false).0 - ARROW_W / 2.0 - PAD - 12.0) * scale;
+        let title_size = 14.0 * scale;
+        let today = crate::clock::fit_semibold_text(&self.names.today, title_size, room);
+        crate::clock::draw_text_semibold_on_baseline(
             image,
             &today,
             (PAD + 4.0) * scale,
-            centered(TITLE_H / 2.0),
-            size,
-            0.95,
-        );
-
-        // Mes mostrado y flechas.
-        let month_size = 14.0 * scale;
-        draw_text_semibold(
-            image,
-            &self.title,
-            (PAD + 4.0) * scale,
-            (TITLE_H + MONTH_H / 2.0) * scale - month_size * 0.62,
-            month_size,
+            (TITLE_H - 8.0) * scale,
+            title_size,
             1.0,
+        );
+        // Mes mostrado, como subtítulo; las flechas lo recorren.
+        let month_size = 12.5 * scale;
+        let month = fit_text(&self.title, month_size, room);
+        draw_text_on_baseline(
+            image,
+            &month,
+            (PAD + 4.0) * scale,
+            (TITLE_H + MONTH_H / 2.0) * scale,
+            month_size,
+            0.78,
         );
         for (next, icon) in [(false, '\u{E70E}'), (true, '\u{E70D}')] {
             let (cx, cy) = Self::arrow_center(next);
@@ -326,7 +325,7 @@ impl CalendarState {
         // Iniciales de los días.
         let small = 12.0 * scale;
         let (small_ascent, small_descent) = line_metrics(small);
-        let weekdays_cy = TITLE_H + MONTH_H + WEEKDAYS_H / 2.0;
+        let weekdays_cy = HEADER_H + WEEKDAYS_H / 2.0;
         for (column, name) in self.names.weekdays.iter().enumerate() {
             let cx = PAD + CELL_W * (column as f32 + 0.5);
             draw_text_on_baseline(

@@ -1,7 +1,9 @@
 //! Dock compacto: Inicio, programas anclados, estado del sistema y hora.
 use crate::apps::{default_apps, draw_app_icon, draw_windows_start_icon, AppItem};
 use crate::clock::{draw_icon_aligned, ClockRenderer};
-use crate::glass::{draw_attention, draw_attention_dot, draw_divider, draw_dock, draw_running_dot};
+use crate::glass::{
+    draw_active_dot, draw_attention, draw_attention_dot, draw_divider, draw_dock, draw_running_dot,
+};
 use crate::spring::Spring;
 use crate::status::{Item, Status};
 use tiny_skia::Pixmap;
@@ -459,6 +461,16 @@ impl BarState {
                 scale,
             );
         }
+        // Entre los anclados y los abiertos sin anclar, una línea: así la posición
+        // de cada anclado no depende de lo que haya abierto (Win+1…9).
+        let pinned = self.primary_apps.len();
+        if pinned > 0
+            && !self.open_apps.is_empty()
+            && self.appearance != crate::style::Appearance::Clear
+        {
+            let between = x + (self.apps_start() + pinned as f32 * APP_STEP) * scale;
+            draw_divider(pixmap, between, cy, DIVIDER_H * 0.75, scale);
+        }
         let dragged = self.drag.filter(|d| d.active);
         let mut lifted = None;
         for (i, (target, app)) in self.items().enumerate() {
@@ -488,6 +500,8 @@ impl BarState {
             );
             if app.attention {
                 draw_attention_dot(pixmap, cx, y + (DOCK_H - 5.0) * scale, scale);
+            } else if app.active {
+                draw_active_dot(pixmap, cx, y + (DOCK_H - 5.0) * scale, scale);
             } else if app.is_running {
                 draw_running_dot(pixmap, cx, y + (DOCK_H - 5.0) * scale, scale);
             }
