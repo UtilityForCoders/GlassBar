@@ -3148,7 +3148,10 @@ impl App {
                 let _ = self.styles.save();
                 n.show_cards(&self.styles);
             }
-            Hit::Group(_, false) | Hit::Panel => return,
+            // Un clic en el nombre de la app o en "Mostrar N más" despliega sus
+            // avisos apilados (o los vuelve a apilar).
+            Hit::Group(sender, false) | Hit::More(sender) => n.center.toggle_group(&sender),
+            Hit::Panel => return,
         }
         self.sync_center();
     }
