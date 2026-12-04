@@ -30,6 +30,7 @@ La cuadrícula, o la tecla Windows, abre el panel de GlassBar al estilo del Inic
 - **Anclado:** los programas del dock.
 - **Recientes:** los últimos programas abiertos, según el registro de uso de Windows (UserAssist) y el historial de GlassBar en `%LOCALAPPDATA%\GlassBar\recent.json`.
 - **Más usadas:** los que más veces se han abierto según ese mismo registro, sin repetir anclados ni recientes.
+- **Todo:** el resto del catálogo, por categorías, en cuadrícula o en lista; el selector de la derecha de la cabecera muestra siempre las tres vistas y recuerda la elegida.
 
 Solo aparecen programas del catálogo (accesos directos del menú Inicio y aplicaciones instaladas). Los que Windows abre sin que lleguen a primer plano, como la barra de juegos, no cuentan. El resto del catálogo, también los programas de Microsoft Store, aparece al buscar. GlassBar solo lee el registro de uso, nunca lo modifica. El catálogo y los iconos de la vista inicial se preparan en segundo plano al iniciar GlassBar y se reutilizan en cada apertura.
 
@@ -41,6 +42,9 @@ Escribe para buscar; la búsqueda ignora mayúsculas y tildes, admite varias pal
 - **Configuración:** las páginas de la Configuración de Windows, por su nombre o por palabras afines ("ratón", "batería", "fondo de pantalla").
 - **Archivos:** los abiertos hace poco según Windows y los del escritorio, Documentos y Descargas (sin entrar en sus carpetas). Solo se leen sus nombres, al abrir el lanzador.
 - **Web:** la última opción busca lo escrito en Bing con el navegador predeterminado. Nada sale del equipo hasta que se elige.
+
+Encima de los resultados, los filtros Todo, Apps, Ajustes, Archivos y Web dejan ver solo un tipo. Al borrar la búsqueda vuelve a Todo.
+
  Enter abre el elemento seleccionado o el primer resultado. El campo admite cursor, Inicio/Fin, Retroceso/Supr, Ctrl+A, Ctrl+V y un botón para limpiar. Las flechas mueven la selección por la cuadrícula y entre secciones (izquierda/derecha editan el texto mientras no haya selección). La rueda y Re Pág/Av Pág desplazan la vista. Escape o un clic fuera cierran el panel.
 
 El botón de encendido del pie abre un menú como el del Inicio de Windows 11 con **Bloquear**, **Suspender**, **Apagar** y **Reiniciar**, con los iconos del sistema (Segoe Fluent Icons). Aparece en 200 ms, desvaneciéndose y subiendo unos píxeles; si los efectos de animación de Windows están desactivados, aparece directamente. También se recorre con las flechas y Enter; Escape o un clic fuera lo cierran sin hacer nada. Apagar y reiniciar piden a Windows el cierre normal, sin forzar el de las aplicaciones abiertas.

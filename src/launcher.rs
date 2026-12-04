@@ -60,6 +60,9 @@ const CHIP_H: f32 = 28.0;
 const CHIP_FONT: f32 = 12.0;
 const CHIP_PAD: f32 = 14.0;
 const CHIP_GAP: f32 = 4.0;
+/// Selector de vista de "Todo": tres partes juntas, alineadas a la derecha.
+const SEGMENT_H: f32 = 26.0;
+const SEGMENT_PAD: f32 = 12.0;
 /// El catálogo completo (lento de leer) se reutiliza entre aperturas durante este tiempo.
 const CATALOG_TTL: Duration = Duration::from_secs(120);
 /// Fondo casi opaco, como el Inicio de Windows en modo oscuro.
@@ -99,10 +102,7 @@ const GLYPH_UNINSTALL: char = '\u{E74D}';
 const GLYPH_CHEVRON_DOWN: char = '\u{E70D}';
 const GLYPH_CHEVRON_RIGHT: char = '\u{E76C}';
 const GLYPH_BACK: char = '\u{E72B}';
-const GLYPH_CHECK: char = '\u{E73E}';
 const GLYPH_SETTINGS: char = '\u{E713}';
-/// Opciones del menú de "Visualización": `CMD_VIEW` más la posición en `View::ALL`.
-const CMD_VIEW: u32 = 100;
 /// Apertura y cierre del panel: el cierre es algo más corto, como en Windows 11.
 const OPEN_ANIM: Duration = Duration::from_millis(240);
 const CLOSE_ANIM: Duration = Duration::from_millis(160);
@@ -116,8 +116,8 @@ pub enum Hit {
     App(usize),
     /// "Mostrar todo" de Recientes: abre la carpeta de recientes de Windows.
     ShowAllRecent,
-    /// "Visualización: …" de Todo: el menú para elegir la vista.
-    ViewPicker,
+    /// Parte `View` del selector de vista de "Todo".
+    View(View),
     /// Carpeta `n` de la vista por categorías.
     Category(usize),
     /// Vuelta de una categoría abierta a "Todo".
@@ -217,7 +217,7 @@ struct Context {
     menu: crate::appmenu::AppMenu,
     x: f32,
     y: f32,
-    entry: Option<AppEntry>,
+    entry: AppEntry,
 }
 
 /// Cómo se muestra la sección "Todo", como el selector del Inicio de Windows 11.
@@ -360,6 +360,8 @@ enum Shape {
     Link,
     /// Filtro de la búsqueda, en forma de pastilla.
     Chip,
+    /// Parte del selector de vista de "Todo".
+    Segment,
 }
 
 /// Elemento pulsable; coordenadas de contenido (x desde `PAD`, y sin desplazamiento).
@@ -797,7 +799,17 @@ impl LauncherState {
             y += count.div_ceil(RECENT_COLS) as f32 * ROW_H + SECTION_GAP;
         }
         headers.push(("Todo".to_string(), y));
-        link(&mut slots, Hit::ViewPicker, y);
+        // El selector de vista, siempre a la vista a la derecha de la cabecera.
+        for (view, x, w) in view_segments() {
+            slots.push(Slot {
+                hit: Hit::View(view),
+                x,
+                y: y + 3.0,
+                w,
+                h: SEGMENT_H,
+                shape: Shape::Segment,
+            });
+        }
         y += HEADER_H + 4.0;
         match self.view {
             View::Category => {
@@ -855,7 +867,6 @@ impl LauncherState {
     fn link_label(&self, hit: Hit) -> String {
         match hit {
             Hit::ShowAllRecent => "Mostrar todo".into(),
-            Hit::ViewPicker => format!("Visualización: {}", self.view.label()),
             Hit::CategoryBack => self
                 .open_category
                 .and_then(|(index, _)| self.categories.get(index))
@@ -1050,15 +1061,7 @@ impl LauncherState {
                 return None;
             };
             let command = context.menu.command(index)?;
-            return match context.entry {
-                Some(entry) => context_action(command, entry),
-                None => {
-                    if let Some(&view) = View::ALL.get(command.wrapping_sub(CMD_VIEW) as usize) {
-                        self.set_view(view);
-                    }
-                    None
-                }
-            };
+            return context_action(command, context.entry);
         }
         if self.power_menu {
             // Con el menú abierto, cualquier clic lo cierra; solo sus opciones actúan.
@@ -1089,7 +1092,7 @@ impl LauncherState {
                     command: folder.to_string_lossy().into_owned(),
                 }));
             }
-            Hit::ViewPicker => self.open_view_menu(),
+            Hit::View(view) => self.set_view(view),
             Hit::Category(index) => {
                 if index < self.categories.len() {
                     self.open_category = Some((index, self.scroll));
@@ -1173,17 +1176,11 @@ impl LauncherState {
             .or_insert_with(|| admin_allowed(&entry.command));
         let menu =
             crate::appmenu::AppMenu::new(context_entries(&entry, self.is_pinned(&entry), admin));
-        self.show_menu(menu, x, y, Some(entry));
+        self.show_menu(menu, x, y, entry);
         true
     }
     /// Muestra `menu` con su esquina en (`x`, `y`), sin salirse del panel.
-    fn show_menu(
-        &mut self,
-        menu: crate::appmenu::AppMenu,
-        x: f32,
-        y: f32,
-        entry: Option<AppEntry>,
-    ) {
+    fn show_menu(&mut self, menu: crate::appmenu::AppMenu, x: f32, y: f32, entry: AppEntry) {
         let (w, h) = menu.size();
         let x = x.min(WIDTH - 8.0 - w).max(8.0);
         // Debajo del cursor si cabe; si no, encima, como los menús de Windows.
@@ -1197,34 +1194,6 @@ impl LauncherState {
         self.menu_opened = animations_enabled().then(Instant::now);
         self.hovered = None;
     }
-    /// Menú de "Visualización", bajo su enlace y alineado con su borde derecho, con
-    /// la vista actual marcada.
-    fn open_view_menu(&mut self) {
-        use crate::appmenu::{Entry, Icon};
-        let entries = View::ALL
-            .iter()
-            .enumerate()
-            .map(|(i, view)| Entry::Item {
-                icon: Icon::Glyph(if *view == self.view { GLYPH_CHECK } else { ' ' }),
-                label: view.label().into(),
-                command: CMD_VIEW + i as u32,
-            })
-            .collect();
-        let mut menu = crate::appmenu::AppMenu::new(entries);
-        menu.hovered = View::ALL.iter().position(|v| *v == self.view);
-        let Some(slot) = self
-            .layout()
-            .slots
-            .into_iter()
-            .find(|s| s.hit == Hit::ViewPicker)
-        else {
-            return;
-        };
-        let (w, _) = menu.size();
-        let x = PAD + slot.x + slot.w - w;
-        let y = VIEW_TOP + slot.y - self.scroll + slot.h + 4.0;
-        self.show_menu(menu, x, y, None);
-    }
     /// Cambia la vista de "Todo" y la recuerda para la próxima vez.
     pub fn set_view(&mut self, view: View) {
         if self.view != view {
@@ -1232,7 +1201,7 @@ impl LauncherState {
             save_view(view);
         }
         self.open_category = None;
-        self.selection = Some(Hit::ViewPicker);
+        self.selection = Some(Hit::View(view));
         self.hovered = None;
         self.scroll = self.scroll.clamp(0.0, self.max_scroll());
     }
@@ -1668,6 +1637,10 @@ impl LauncherState {
                     self.draw_chip(&mut view, slot, x, y, lit, scale);
                     continue;
                 }
+                Shape::Segment => {
+                    self.draw_segment(&mut view, slot, x, y, lit, scale);
+                    continue;
+                }
                 Shape::Folder => {
                     if let Hit::Category(index) = slot.hit {
                         self.draw_folder(&mut view, index, slot, x, y, lit, chosen, scale);
@@ -1805,6 +1778,74 @@ impl LauncherState {
             None,
         );
         self.view_layer = Some(view);
+    }
+
+    /// Parte del selector de vista. La primera dibuja también el fondo común; la
+    /// vista actual va rellena del color de énfasis.
+    fn draw_segment(&self, image: &mut Pixmap, slot: &Slot, x: f32, y: f32, lit: bool, scale: f32) {
+        let Hit::View(option) = slot.hit else {
+            return;
+        };
+        let s = |v: f32| v * scale;
+        if option == View::ALL[0] {
+            let total: f32 = view_segments().iter().map(|(_, _, w)| w).sum();
+            fill_rounded(
+                image,
+                [255, 255, 255, 10],
+                s(x),
+                s(y),
+                s(total),
+                s(slot.h),
+                s(6.0),
+            );
+            stroke_rounded(
+                image,
+                [255, 255, 255, 34],
+                s(x),
+                s(y),
+                s(total),
+                s(slot.h),
+                s(6.0),
+                scale,
+            );
+        }
+        let active = self.view == option;
+        let (ix, iy, iw, ih) = (x + 2.0, y + 2.0, slot.w - 4.0, slot.h - 4.0);
+        if active {
+            let fill = crate::accent::current().dark;
+            fill_rounded(image, fill, s(ix), s(iy), s(iw), s(ih), s(4.0));
+        } else if lit {
+            fill_rounded(
+                image,
+                [255, 255, 255, 22],
+                s(ix),
+                s(iy),
+                s(iw),
+                s(ih),
+                s(4.0),
+            );
+        }
+        if self.selection == Some(slot.hit) {
+            let light = crate::accent::current().light;
+            stroke_rounded(
+                image,
+                light,
+                s(ix),
+                s(iy),
+                s(iw),
+                s(ih),
+                s(4.0),
+                2.0 * scale,
+            );
+        }
+        let label = option.label();
+        let tx = x + (slot.w - text_width(label, CHIP_FONT)) / 2.0;
+        let ty = y + slot.h / 2.0 - 6.5;
+        if active {
+            draw_text_semibold(image, label, s(tx), s(ty), s(CHIP_FONT), 1.0);
+        } else {
+            self.text(image, label, tx, ty, CHIP_FONT, scale, 0.8);
+        }
     }
 
     /// Pastilla de un filtro: la elegida, rellena del color de énfasis; las demás,
@@ -2900,6 +2941,25 @@ fn first_result(slots: &[Slot]) -> Option<Hit> {
     slots.iter().find(|s| s.shape != Shape::Chip).map(|s| s.hit)
 }
 
+/// Partes del selector de vista: cada vista con su x y su ancho, en coordenadas
+/// de contenido, juntas y alineadas con el borde derecho.
+fn view_segments() -> Vec<(View, f32, f32)> {
+    let widths: Vec<f32> = View::ALL
+        .iter()
+        .map(|v| text_width(v.label(), CHIP_FONT) + 2.0 * SEGMENT_PAD)
+        .collect();
+    let mut x = CONTENT_W - widths.iter().sum::<f32>();
+    View::ALL
+        .iter()
+        .zip(widths)
+        .map(|(&view, w)| {
+            let segment = (view, x, w);
+            x += w;
+            segment
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2985,7 +3045,9 @@ mod tests {
                 Hit::Pinned(0),
                 Hit::ShowAllRecent,
                 Hit::Recent(0),
-                Hit::ViewPicker,
+                Hit::View(View::Category),
+                Hit::View(View::Grid),
+                Hit::View(View::List),
                 Hit::Category(0)
             ]
         );
@@ -3129,19 +3191,13 @@ mod tests {
     #[test]
     fn the_view_picker_switches_to_grid_and_list() {
         let mut menu = state();
-        assert_eq!(menu.link_label(Hit::ViewPicker), "Visualización: Categoría");
-        assert!(menu.activate(Hit::ViewPicker).is_none());
-        assert!(menu.overlay_open());
-        let context = menu.context.as_ref().unwrap();
-        assert!(context.entry.is_none());
-        // La vista actual sale resaltada.
-        assert_eq!(context.menu.hovered, Some(0));
-        let (cx, cy) = (context.x, context.y);
-        let (_, h) = context.menu.size();
-        // Tercera opción: Lista.
-        let hit = menu.hit_test(cx + 20.0, cy + h - 20.0).unwrap();
+        // Las tres vistas se ven siempre; la elegida es una parte del selector.
+        let (x, y) = point_of(&menu, Hit::View(View::List));
+        let hit = menu.hit_test(x, y).unwrap();
+        assert_eq!(hit, Hit::View(View::List));
         assert!(menu.activate(hit).is_none());
         assert_eq!(menu.view, View::List);
+        assert_eq!(menu.selection, Some(Hit::View(View::List)));
         assert!(!menu.overlay_open());
         let layout = menu.layout();
         let titles: Vec<_> = layout.headers.iter().map(|(t, _)| t.as_str()).collect();
@@ -3222,12 +3278,12 @@ mod tests {
         assert_eq!(menu.selection, Some(Hit::Pinned(COLS)));
         menu.move_selection(1, 0);
         assert_eq!(menu.selection, Some(Hit::Pinned(COLS + 1)));
-        // Bajar desde la última fila de anclados pasa por "Visualización" y luego a
-        // la cuadrícula de "Todo", hasta su última app.
+        // Bajar desde la última fila de anclados pasa por el selector de vista y
+        // luego a la cuadrícula de "Todo", hasta su última app.
         menu.move_selection(0, 1);
-        assert_eq!(menu.selection, Some(Hit::ViewPicker));
+        assert!(matches!(menu.selection, Some(Hit::View(_))));
         menu.move_selection(0, 1);
-        assert_eq!(menu.selection, Some(Hit::App(COLS - 1)));
+        assert!(matches!(menu.selection, Some(Hit::App(i)) if i < COLS));
         for _ in 0..10 {
             menu.move_selection(0, 1);
         }
