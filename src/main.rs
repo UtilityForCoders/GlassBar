@@ -3535,6 +3535,17 @@ impl App {
         }
     }
 
+    /// Si Explorer no dejó fuera del área de trabajo la franja de la barra superior
+    /// o la del dock siempre visible, la pone a mano (ver `AppBar::keep`).
+    fn keep_reservations(&self) {
+        if let Some(bar) = &self.appbar {
+            bar.keep();
+        }
+        if let Some(bar) = self.top.as_ref().and_then(|top| top.appbar.as_ref()) {
+            bar.keep();
+        }
+    }
+
     /// Al salir: devuelve la barra nativa y el sitio reservado.
     fn release_shell(&mut self) {
         self.appbar = None;
@@ -4546,6 +4557,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             } else if id == TIMER_TICK {
                 with_app(|app| {
                     app.shell.maintain();
+                    app.keep_reservations();
                     app.refresh_top_bar();
                     // Pasar a pantalla completa (F11) no cambia la ventana activa.
                     app.check_priority(false);
