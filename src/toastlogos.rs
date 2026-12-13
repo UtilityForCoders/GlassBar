@@ -138,13 +138,23 @@ fn texts(xml: &str) -> Vec<String> {
     result
 }
 
-/// La imagen con `placement="appLogoOverride"`, si es un archivo local.
+/// La imagen con `placement="appLogoOverride"`, si es un archivo local. En las
+/// plantillas antiguas con imagen (`ToastImageAndText01` a `04`, las que usan
+/// Firefox y Zen), la imagen sin `placement` es la del icono (la de la web); en
+/// `ToastGeneric` sería una imagen dentro del aviso y no cuenta.
 fn logo(xml: &str) -> Option<Logo> {
+    let legacy = legacy_image_template(xml);
     let mut rest = xml;
     while let Some(start) = rest.find("<image") {
         rest = &rest[start + "<image".len()..];
         let tag = &rest[..rest.find('>').unwrap_or(rest.len())];
-        if attribute(tag, "placement").as_deref() != Some("appLogoOverride") {
+        let placement = attribute(tag, "placement");
+        let is_logo = match placement.as_deref() {
+            Some("appLogoOverride") => true,
+            None => legacy,
+            Some(_) => false,
+        };
+        if !is_logo {
             continue;
         }
         let path = attribute(tag, "src").and_then(|src| local_path(&src))?;
@@ -152,6 +162,16 @@ fn logo(xml: &str) -> Option<Logo> {
         return Some(Logo { path, circle });
     }
     None
+}
+
+/// El aviso usa una plantilla antigua con imagen (`ToastImageAndText0x`).
+fn legacy_image_template(xml: &str) -> bool {
+    let Some(start) = xml.find("<binding") else {
+        return false;
+    };
+    let rest = &xml[start + "<binding".len()..];
+    let tag = &rest[..rest.find('>').unwrap_or(rest.len())];
+    attribute(tag, "template").is_some_and(|t| t.starts_with("ToastImageAndText"))
 }
 
 /// El valor del atributo `name` de una etiqueta.
@@ -370,6 +390,10 @@ mod tests {
 
     const PHONE: &str = r#"<toast><visual><binding template="ToastGeneric"><image id="1" src="file:///C:\Users\u\app_icons\app_icon_com.instagram.android_1.png" placement="appLogoOverride" hint-crop="square"/><text id="1">Instagram</text><text id="2">Team</text><text id="3">Joel envió una foto.</text></binding></visual></toast>"#;
 
+    const FIREFOX: &str = r#"<toast launch="program&#xA;firefox"><visual><binding template="ToastImageAndText04"><image id="1" src="file:///C:/Users/u/AppData/Local/Temp/notificationimages/b2c3.png"/><text id="1">Pedido listo</text><text id="2">Tu pedido 1234 ya se puede recoger.</text><text id="3" placement="attribution">via tienda.example.com</text></binding></visual></toast>"#;
+
+    const HERO: &str = r#"<toast><visual><binding template="ToastGeneric"><text>Foto nueva</text><text>Mira esto</text><image src="C:\Users\u\foto.png"/></binding></visual></toast>"#;
+
     fn toast(sender: &str, title: &str, body: &str) -> Toast {
         Toast {
             sender: sender.into(),
@@ -415,6 +439,26 @@ mod tests {
         let phone = toast("Instagram", "Team", "Joel envió una foto.");
         assert!(matching_logo(PHONE, &phone).is_some());
         assert!(matching_logo(PHONE, &toast("Instagram", "Otro", "")).is_none());
+    }
+
+    #[test]
+    fn firefox_toasts_give_the_site_icon() {
+        // Firefox y Zen usan la plantilla antigua: su única imagen es el icono.
+        assert_eq!(
+            logo(FIREFOX),
+            Some(Logo {
+                path: "C:/Users/u/AppData/Local/Temp/notificationimages/b2c3.png".into(),
+                circle: false,
+            })
+        );
+        let shown = toast(
+            "Zen Browser",
+            "Pedido listo",
+            "Tu pedido 1234 ya se puede recoger.",
+        );
+        assert!(matching_logo(FIREFOX, &shown).is_some());
+        // En `ToastGeneric`, una imagen sin `placement` va dentro del aviso.
+        assert_eq!(logo(HERO), None);
     }
 
     #[test]

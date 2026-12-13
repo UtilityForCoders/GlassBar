@@ -1,16 +1,19 @@
 //! Actualizaciones desde las versiones publicadas en GitHub: mira si hay una más
 //! nueva que la instalada y, con un clic, descarga su instalador, comprueba su suma
 //! SHA-256 y lo ejecuta en silencio. Usa WinHTTP y la criptografía de Windows, sin
-//! dependencias propias. Solo se pide la última versión publicada: no se envía
-//! ningún dato del equipo ni del uso.
+//! dependencias propias. Solo se pide la lista de sumas de la última versión
+//! publicada: no se envía ningún dato del equipo ni del uso.
+//!
+//! No se usa la API de GitHub: sin autenticar admite 60 peticiones por hora y por
+//! IP, que se agotan con facilidad en redes compartidas (y entonces responde 403).
+//! Las descargas de `releases/latest/download/` no tienen ese límite.
 use std::path::{Path, PathBuf};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::{
-    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetTimeouts, INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE,
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 /// Repositorio donde se publican las versiones.
@@ -50,24 +53,8 @@ impl std::fmt::Display for Version {
 pub struct Release {
     pub version: Version,
     installer: String,
-    sums: String,
-}
-
-#[derive(serde::Deserialize)]
-struct GithubRelease {
-    tag_name: String,
-    #[serde(default)]
-    draft: bool,
-    #[serde(default)]
-    prerelease: bool,
-    #[serde(default)]
-    assets: Vec<GithubAsset>,
-}
-
-#[derive(serde::Deserialize)]
-struct GithubAsset {
-    name: String,
-    browser_download_url: String,
+    /// Suma SHA-256 esperada del instalador, en hexadecimal.
+    sum: String,
 }
 
 /// Nombre del instalador de `version`, como lo publica `release.yml`.
@@ -75,24 +62,18 @@ fn installer_name(version: Version) -> String {
     format!("glassbar-setup-{version}-x64.exe")
 }
 
-/// La versión de la respuesta de GitHub, si trae instalador y sumas.
-fn parse_release(json: &[u8]) -> Option<Release> {
-    let release: GithubRelease = serde_json::from_slice(json).ok()?;
-    if release.draft || release.prerelease {
-        return None;
-    }
-    let version = Version::parse(&release.tag_name)?;
-    let url = |name: &str| {
-        release
-            .assets
-            .iter()
-            .find(|asset| asset.name == name)
-            .map(|asset| asset.browser_download_url.clone())
-    };
-    Some(Release {
-        version,
-        installer: url(&installer_name(version))?,
-        sums: url("SHA256SUMS.txt")?,
+/// La versión y la suma del instalador que lista un SHA256SUMS.txt
+/// (`<suma>  <archivo>` por línea).
+fn parse_sums(sums: &str) -> Option<(Version, String)> {
+    sums.lines().find_map(|line| {
+        let (sum, file) = line.trim().split_once(char::is_whitespace)?;
+        let file = file.trim().trim_start_matches('*');
+        let version = file
+            .strip_prefix("glassbar-setup-")?
+            .strip_suffix("-x64.exe")
+            .and_then(Version::parse)?;
+        (sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| (version, sum.to_ascii_lowercase()))
     })
 }
 
@@ -103,20 +84,26 @@ pub fn newer() -> Result<Option<Release>, String> {
     Ok((release.version > Version::current()).then_some(release))
 }
 
-/// La última versión publicada.
+/// La última versión publicada (GitHub excluye borradores y preliminares).
 pub fn latest() -> Result<Release, String> {
-    let url = format!("https://api.github.com/repos/{REPOSITORY}/releases/latest");
-    let json = get(&url)?;
-    parse_release(&json).ok_or_else(|| "la versión publicada no trae instalador".into())
+    let url = format!("https://github.com/{REPOSITORY}/releases/latest/download/SHA256SUMS.txt");
+    let sums = String::from_utf8_lossy(&get(&url)?).into_owned();
+    let (version, sum) = parse_sums(&sums).ok_or("la versión publicada no trae instalador")?;
+    Ok(Release {
+        version,
+        installer: format!(
+            "https://github.com/{REPOSITORY}/releases/download/v{version}/{}",
+            installer_name(version)
+        ),
+        sum,
+    })
 }
 
 /// Descarga el instalador de `release` y comprueba su suma. Devuelve dónde quedó.
 pub fn download(release: &Release) -> Result<PathBuf, String> {
     let name = installer_name(release.version);
-    let sums = String::from_utf8_lossy(&get(&release.sums)?).into_owned();
-    let expected = expected_sum(&sums, &name).ok_or("SHA256SUMS.txt no trae el instalador")?;
     let installer = get(&release.installer)?;
-    if sha256_hex(&installer)? != expected {
+    if sha256_hex(&installer)? != release.sum {
         return Err("el instalador descargado no coincide con su suma SHA-256".into());
     }
     let folder = std::env::temp_dir().join("GlassBar");
@@ -134,15 +121,6 @@ pub fn install(installer: &Path) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
-}
-
-/// La suma de `name` en un SHA256SUMS.txt (`<suma>  <archivo>` por línea).
-fn expected_sum(sums: &str, name: &str) -> Option<String> {
-    sums.lines().find_map(|line| {
-        let (sum, file) = line.trim().split_once(char::is_whitespace)?;
-        let file = file.trim().trim_start_matches('*');
-        (file == name && sum.len() == 64).then(|| sum.to_ascii_lowercase())
-    })
 }
 
 /// SHA-256 en hexadecimal, con la criptografía de Windows.
@@ -212,10 +190,6 @@ fn get(url: &str) -> Result<Vec<u8>, String> {
         if request.0.is_null() {
             return Err("no se pudo preparar la petición".into());
         }
-        let headers: Vec<u16> = "Accept: application/vnd.github+json\r\n"
-            .encode_utf16()
-            .collect();
-        let _ = WinHttpAddRequestHeaders(request.0, &headers, WINHTTP_ADDREQ_FLAG_ADD);
         WinHttpSendRequest(request.0, None, None, 0, 0, 0)
             .and_then(|_| WinHttpReceiveResponse(request.0, std::ptr::null_mut()))
             .map_err(|e| format!("sin respuesta de {host}: {}", e.message()))?;
@@ -270,41 +244,19 @@ mod tests {
     }
 
     #[test]
-    fn a_release_needs_its_installer_and_sums() {
-        let json = br#"{
-            "tag_name": "v0.3.0",
-            "draft": false,
-            "prerelease": false,
-            "assets": [
-                {"name": "glassbar-0.3.0-x64.exe", "browser_download_url": "https://x/exe"},
-                {"name": "glassbar-setup-0.3.0-x64.exe", "browser_download_url": "https://x/setup"},
-                {"name": "SHA256SUMS.txt", "browser_download_url": "https://x/sums"}
-            ]
-        }"#;
-        let release = parse_release(json).unwrap();
-        assert_eq!(release.version, Version(0, 3, 0));
-        assert_eq!(release.installer, "https://x/setup");
-        assert_eq!(release.sums, "https://x/sums");
-        // Sin instalador, o preliminar, no sirve.
-        let missing = br#"{"tag_name": "v0.3.0", "assets": []}"#;
-        assert_eq!(parse_release(missing), None);
-        let beta = String::from_utf8_lossy(json)
-            .replace(r#""prerelease": false"#, r#""prerelease": true"#);
-        assert_eq!(parse_release(beta.as_bytes()), None);
-    }
-
-    #[test]
-    fn sums_are_found_by_file_name() {
-        let sum = "a".repeat(64);
+    fn the_installer_is_found_in_the_sums() {
+        let sum = "A".repeat(64);
         let sums = format!(
-            "{}  glassbar-0.3.0-x64.exe\n{sum} *glassbar-setup-0.3.0-x64.exe\n",
+            "{}  glassbar-0.3.0-x64.exe
+{sum} *glassbar-setup-0.3.0-x64.exe
+",
             "b".repeat(64)
         );
-        assert_eq!(
-            expected_sum(&sums, "glassbar-setup-0.3.0-x64.exe"),
-            Some(sum)
-        );
-        assert_eq!(expected_sum(&sums, "otro.exe"), None);
+        assert_eq!(parse_sums(&sums), Some((Version(0, 3, 0), "a".repeat(64))));
+        // Sin instalador, o con una suma que no lo es, no sirve.
+        assert_eq!(parse_sums(&format!("{sum}  glassbar-0.3.0-x64.exe")), None);
+        assert_eq!(parse_sums("abc *glassbar-setup-0.3.0-x64.exe"), None);
+        assert_eq!(parse_sums(""), None);
     }
 
     #[test]
