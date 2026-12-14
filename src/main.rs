@@ -134,6 +134,8 @@ const WM_LAUNCHER_ICONS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP +
 const WM_SPOTLIGHT_ICONS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 14;
 /// Identificador del atajo global Alt+Espacio (`RegisterHotKey`).
 const HOTKEY_SPOTLIGHT: i32 = 1;
+/// Llegan los datos del buscador rápido, leídos en otro hilo.
+const WM_SPOTLIGHT_DATA: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 16;
 const WM_NOTIFICATIONS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 13;
 /// El hilo del fondo de pantalla calculó otro color para el logo de Inicio.
 const WM_LOGO_COLOR: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 15;
@@ -1906,6 +1908,8 @@ struct SpotlightWindow {
     /// Última posición del ratón vista: al crecer la lista bajo un ratón quieto,
     /// Windows avisa de un movimiento que no ha habido y no debe cambiar lo elegido.
     cursor: POINT,
+    /// Lectura del catálogo en curso en otro hilo; avisa con `WM_SPOTLIGHT_DATA`.
+    loading: Option<std::sync::mpsc::Receiver<spotlight::Catalog>>,
 }
 impl SpotlightWindow {
     fn new(owner: HWND, model: spotlight::SpotlightState) -> Result<Self> {
@@ -1935,7 +1939,70 @@ impl SpotlightWindow {
             visible: false,
             transition: launcher::Transition::hidden(),
             cursor: POINT::default(),
+            loading: None,
         })
+    }
+    /// Lee en otro hilo las apps, los archivos y el uso, sin parar la interfaz: el
+    /// panel se abre en el acto con lo que ya tenía y se pone al día al llegar.
+    fn reload(&mut self, pinned: Vec<apps::AppEntry>) {
+        if self.loading.is_some() {
+            return;
+        }
+        let apps = self.model.reusable_apps();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let window = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let catalog = spotlight::Catalog::load(&pinned, apps);
+            if sender.send(catalog).is_ok() {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(HWND(window as *mut _)),
+                        WM_SPOTLIGHT_DATA,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        });
+        self.loading = Some(receiver);
+    }
+    /// Pone los datos leídos en otro hilo, si ya han llegado.
+    fn receive(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(receiver) = &self.loading else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(catalog) => {
+                self.loading = None;
+                self.model.apply(catalog);
+                if self.visible {
+                    self.render();
+                } else {
+                    self.warm_up();
+                }
+            }
+            Err(TryRecvError::Disconnected) => self.loading = None,
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+    /// Con el panel oculto, dibuja las sugerencias sin mostrarlas: así sus iconos
+    /// se cargan ya y la próxima apertura sale completa.
+    fn warm_up(&mut self) {
+        if self.scale == 0.0 {
+            self.place();
+        }
+        self.model.reset();
+        let width = (spotlight::WIDTH * self.scale).ceil() as u32;
+        let height = (self.model.height() * self.scale).ceil() as u32;
+        if (width, height) != (self.surface.width, self.surface.height) {
+            self.surface.release();
+            self.surface.width = width;
+            self.surface.height = height;
+        }
+        if let Some(pixmap) = self.surface.pixmap() {
+            self.model.draw(pixmap, self.scale);
+        }
     }
     /// Lo coloca en el monitor del ratón, a un quinto de su alto, como Spotlight.
     fn place(&mut self) {
@@ -2047,6 +2114,13 @@ unsafe extern "system" fn spotlight_wndproc(
             with_app(|app| {
                 if let Some(panel) = &mut app.spotlight {
                     panel.present();
+                }
+            });
+        }
+        WM_SPOTLIGHT_DATA => {
+            with_app(|app| {
+                if let Some(panel) = &mut app.spotlight {
+                    panel.receive();
                 }
             });
         }
@@ -2835,23 +2909,40 @@ impl App {
             return;
         }
         self.close_popups();
-        let pinned: Vec<_> = self
-            .bar
+        let pinned = self.pinned_entries();
+        let Some(panel) = self.spotlight_window() else {
+            return;
+        };
+        // Primero se muestra, con lo que ya había; la lectura va después y aparte.
+        panel.model.reset();
+        panel.show();
+        panel.reload(pinned);
+    }
+
+    /// Crea el buscador rápido oculto y lee ya su catálogo, para que la primera
+    /// apertura tampoco espere.
+    fn prepare_spotlight(&mut self) {
+        let pinned = self.pinned_entries();
+        if let Some(panel) = self.spotlight_window() {
+            panel.reload(pinned);
+        }
+    }
+
+    /// La ventana del buscador rápido, creada la primera vez.
+    fn spotlight_window(&mut self) -> Option<&mut SpotlightWindow> {
+        if self.spotlight.is_none() {
+            let panel = SpotlightWindow::new(self.hwnd, spotlight::SpotlightState::new()).ok()?;
+            self.spotlight = Some(panel);
+        }
+        self.spotlight.as_mut()
+    }
+
+    fn pinned_entries(&self) -> Vec<apps::AppEntry> {
+        self.bar
             .primary_apps
             .iter()
             .map(|a| a.entry.clone())
-            .collect();
-        if self.spotlight.is_none() {
-            let model = spotlight::SpotlightState::new(&pinned);
-            match SpotlightWindow::new(self.hwnd, model) {
-                Ok(panel) => self.spotlight = Some(panel),
-                Err(_) => return,
-            }
-        }
-        if let Some(panel) = &mut self.spotlight {
-            panel.model.refresh(&pinned);
-            panel.show();
-        }
+            .collect()
     }
 
     fn toggle_launcher(&mut self) {
@@ -8620,6 +8711,7 @@ fn main() -> Result<()> {
         let _ = SetTimer(Some(hwnd), TIMER_UPDATE, update::CHECK_EVERY_MS, None);
 
         APP.with(|cell| *cell.borrow_mut() = Some(app));
+        with_app(|app| app.prepare_spotlight());
 
         // La tecla Windows abre el lanzador propio; se quita al salir del bucle.
         let _winkey = winkey::WinKey::install(hwnd, WM_SHOW_LAUNCHER, WM_SHORTCUT);
