@@ -135,6 +135,53 @@ fn compose(apps: Vec<AppEntry>, extras: Vec<Extra>) -> Vec<Item> {
     items
 }
 
+/// Lo que se lee del sistema para buscar: las apps, los archivos y el uso de
+/// cada app. Leerlo tarda (el catálogo, sobre todo), así que se lee en otro hilo
+/// y el panel se abre en el acto con lo de la vez anterior.
+pub struct Catalog {
+    apps: Vec<AppEntry>,
+    files: Vec<AppEntry>,
+    scores: HashMap<String, u64>,
+    /// `apps` se acaba de leer (si no, es el catálogo anterior reutilizado).
+    fresh: bool,
+}
+impl Catalog {
+    /// Lee todo; con `apps`, reutiliza ese catálogo en vez de leerlo otra vez.
+    pub fn load(pinned: &[AppEntry], apps: Option<Vec<AppEntry>>) -> Self {
+        let fresh = apps.is_none();
+        let apps = apps.unwrap_or_else(|| crate::catalog::installed(pinned));
+        let scores = read_scores(&apps);
+        let files = crate::catalog::searchable_files();
+        Self {
+            apps,
+            files,
+            scores,
+            fresh,
+        }
+    }
+}
+
+/// Veces que Windows ha visto abrir cada app, más un extra si se abrió hace
+/// poco desde GlassBar.
+fn read_scores(apps: &[AppEntry]) -> HashMap<String, u64> {
+    let usage = crate::usage::load();
+    let history = crate::catalog::recent();
+    apps.iter()
+        .map(|entry| {
+            let runs = entry
+                .command
+                .strip_prefix("shell:AppsFolder\\")
+                .and_then(|name| usage.get(&name.to_lowercase()))
+                .map_or(0, |u| u.runs as u64);
+            let recent = history
+                .iter()
+                .any(|l| l.entry.command.eq_ignore_ascii_case(&entry.command));
+            let bonus = if recent { HISTORY_BONUS } else { 0 };
+            (entry.command.to_lowercase(), runs + bonus)
+        })
+        .collect()
+}
+
 pub struct SpotlightState {
     apps: Vec<AppEntry>,
     files: Vec<AppEntry>,
@@ -151,15 +198,17 @@ pub struct SpotlightState {
     icons: HashMap<String, Option<Pixmap>>,
     requested: std::collections::HashSet<String>,
     loader: Option<IconLoader>,
-    loaded: Instant,
+    /// Cuándo se leyó el catálogo de apps (nunca, hasta el primer `apply`).
+    loaded: Option<Instant>,
 }
 
 impl SpotlightState {
-    pub fn new(pinned: &[AppEntry]) -> Self {
-        Self::with_apps(crate::catalog::installed(pinned))
+    /// Vacío: no lee nada del sistema; los datos llegan con `apply`.
+    pub fn new() -> Self {
+        Self::with_apps(Vec::new())
     }
     fn with_apps(apps: Vec<AppEntry>) -> Self {
-        let mut state = Self {
+        Self {
             apps,
             files: Vec::new(),
             scores: HashMap::new(),
@@ -172,45 +221,37 @@ impl SpotlightState {
             icons: HashMap::new(),
             requested: Default::default(),
             loader: None,
-            loaded: Instant::now(),
-        };
-        state.scores = state.read_scores();
-        state
-    }
-    /// Prepara una apertura: el campo vacío, el uso al día y, si es viejo, el
-    /// catálogo otra vez.
-    pub fn refresh(&mut self, pinned: &[AppEntry]) {
-        if self.loaded.elapsed() > CATALOG_TTL {
-            self.apps = crate::catalog::installed(pinned);
-            self.loaded = Instant::now();
+            loaded: None,
         }
-        self.scores = self.read_scores();
-        self.files = crate::catalog::searchable_files();
+    }
+    /// Prepara una apertura: el campo vacío y las sugerencias con lo que ya hay.
+    /// No lee nada del sistema, para que el panel salga en el acto.
+    pub fn reset(&mut self) {
         self.query.clear();
         self.offset = 0.0;
         self.caret_on = true;
         self.update_results();
     }
-    /// Veces que Windows ha visto abrir cada app, más un extra si se abrió hace
-    /// poco desde GlassBar.
-    fn read_scores(&self) -> HashMap<String, u64> {
-        let usage = crate::usage::load();
-        let history = crate::catalog::recent();
-        self.apps
-            .iter()
-            .map(|entry| {
-                let runs = entry
-                    .command
-                    .strip_prefix("shell:AppsFolder\\")
-                    .and_then(|name| usage.get(&name.to_lowercase()))
-                    .map_or(0, |u| u.runs as u64);
-                let recent = history
-                    .iter()
-                    .any(|l| l.entry.command.eq_ignore_ascii_case(&entry.command));
-                let bonus = if recent { HISTORY_BONUS } else { 0 };
-                (entry.command.to_lowercase(), runs + bonus)
-            })
-            .collect()
+    /// El catálogo de apps actual si aún vale, para no leerlo otra vez.
+    pub fn reusable_apps(&self) -> Option<Vec<AppEntry>> {
+        self.loaded
+            .filter(|at| at.elapsed() < CATALOG_TTL)
+            .map(|_| self.apps.clone())
+    }
+    /// Pone los datos leídos en otro hilo. Lo escrito se mantiene y, si sigue en
+    /// la lista, también el resultado elegido.
+    pub fn apply(&mut self, catalog: Catalog) {
+        if catalog.fresh || self.loaded.is_none() {
+            self.loaded = Some(Instant::now());
+        }
+        self.apps = catalog.apps;
+        self.files = catalog.files;
+        self.scores = catalog.scores;
+        let chosen = self.results.get(self.selected).cloned();
+        self.update_results();
+        if let Some(index) = chosen.and_then(|c| self.results.iter().position(|r| *r == c)) {
+            self.selected = index;
+        }
     }
     pub fn load_icons_with(&mut self, loader: IconLoader) {
         self.icons.clear();
@@ -855,5 +896,33 @@ mod tests {
         assert!(state.complete());
         assert_eq!(state.query.text(), "Safari");
         assert_eq!(state.hit_test(100.0, 10.0), None);
+    }
+
+    #[test]
+    fn data_arriving_later_keeps_the_query_and_the_chosen_result() {
+        let mut state = SpotlightState::new();
+        assert!(state.reusable_apps().is_none());
+        state.reset();
+        state.insert_text("s");
+        // Sin datos aún solo sale la búsqueda web.
+        assert!(!matches!(state.activate(0, false), Some(Action::Launch(_))));
+        let catalog = |apps: Vec<AppEntry>, fresh| Catalog {
+            apps,
+            files: Vec::new(),
+            scores: HashMap::new(),
+            fresh,
+        };
+        state.apply(catalog(vec![app("Safari"), app("Sistema")], true));
+        assert_eq!(state.query.text(), "s");
+        state.move_selection(1);
+        let chosen = state.activate(state.selected(), false);
+        assert!(chosen.is_some());
+        // Llega otra lectura con una app más delante: lo elegido no cambia.
+        state.apply(catalog(
+            vec![app("Spotify"), app("Safari"), app("Sistema")],
+            false,
+        ));
+        assert_eq!(state.activate(state.selected(), false), chosen);
+        assert!(state.reusable_apps().is_some());
     }
 }
